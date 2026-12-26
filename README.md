@@ -12,7 +12,8 @@
 
   <p align="center">
     <strong>IROS 2026</strong> &nbsp;|&nbsp;
-    <a href="https://arxiv.org/abs/2609.17387">Paper (arXiv)</a>
+    <a href="https://doi.org/10.1109/IROS61738.2026.11777007">Paper (IEEE Xplore)</a> &nbsp;|&nbsp;
+    <a href="https://arxiv.org/abs/2609.17387">arXiv</a>
   </p>
 
 </p>
@@ -22,6 +23,11 @@ https://github.com/user-attachments/assets/c9a58b97-0ae1-4cf7-a70d-96b524f3628c
 ---
 
 **PanoGS-SLAM** is a real-time SLAM system that reconstructs scenes with 3D Gaussian Splatting from **360° panoramic images**. It is the first panoramic dense SLAM system built on 3D Gaussian Splatting, performing differentiable rendering and pose optimization directly in the spherical domain.
+
+## News
+
+- **[2026.12]** 🚀 **PanoGS-SLAM v2** is released! Coexisting alongside `v1/` in this repository, `v2/` introduces a zero-sync panoramic CUDA-Graph tracking & fused multi-view mapping engine, delivering **12–16× speedup** at 960×480 (**14–67 FPS**) and **30–44 FPS real-time 4K (`4096×2048`)** panoramic SLAM. See [`v2/README.md`](v2/README.md) for details and benchmarks.
+- **[2026]** 🎉 **PanoGS-SLAM** has been accepted to **IROS 2026**! The published proceedings paper is now available on [IEEE Xplore](https://doi.org/10.1109/IROS61738.2026.11777007) (`pp. 6705–6712`) and [arXiv](https://arxiv.org/abs/2609.17387).
 
 ## Repository Structure (`v1` & `v2`)
 
@@ -142,11 +148,13 @@ If you find PanoGS-SLAM useful in your research, please cite:
 
 ```bibtex
 @inproceedings{mao2026panogsslam,
-  title     = {{PanoGS-SLAM: Panoramic 3D Gaussian Splatting SLAM}},
   author    = {Mao, Yongqi and Shi, Hao and Zhang, Yufan and Yi, Zhonghua and Guo, Xiangfei and Wang, Kaiwei},
-  booktitle = {IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  booktitle = {2026 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  title     = {PanoGS-SLAM: Panoramic 3D Gaussian Splatting SLAM},
   year      = {2026},
-  note      = {arXiv:2609.17387}
+  pages     = {6705-6712},
+  publisher = {IEEE},
+  doi       = {10.1109/IROS61738.2026.11777007}
 }
 ```
 

@@ -1,6 +1,6 @@
 # PanoGS-SLAM v1 (Original IROS 2026 Implementation)
 
-This directory contains the original **PanoGS-SLAM** implementation corresponding to our IROS 2026 paper ([arXiv:2609.17387](https://arxiv.org/abs/2609.17387)), with minimal non-algorithmic compatibility fixes for modern CUDA 12/13, NumPy ≥ 1.24, headless execution, and `evo`.
+This directory contains the original **PanoGS-SLAM** implementation corresponding to our IROS 2026 paper ([IEEE Xplore](https://doi.org/10.1109/IROS61738.2026.11777007), [arXiv:2609.17387](https://arxiv.org/abs/2609.17387)), with minimal non-algorithmic compatibility fixes for modern CUDA 12/13, NumPy ≥ 1.24, headless execution, and `evo`.
 
 For the accelerated real-time / 4K version and v2 vs. v1 benchmarks, see [`../v2/README.md`](../v2/README.md).
 
