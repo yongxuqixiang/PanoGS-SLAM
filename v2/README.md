@@ -2,8 +2,8 @@
 
 **PanoGS-SLAM v2** accelerates the original IROS 2026 PanoGS-SLAM ([`../v1/`](../v1/), [IEEE Xplore](https://doi.org/10.1109/IROS61738.2026.11777007), [arXiv:2609.17387](https://arxiv.org/abs/2609.17387)) with a custom zero-sync panoramic CUDA engine and exact spherical backward differentiation:
 
-- **12.4× total / 15.6× steady-state speedup** across all 5 full SynPano scenes at `960×480` (**14–67 FPS**, mean **31.3 FPS**) while preserving comparable keyframe tracking accuracy and viewport quality, improving full-ERP PSNR (`29.33 → 29.68 dB`) & LPIPS (`0.181 → 0.174`), and cutting map size by **58%** (`96k → 41k` Gaussians).
-- **Real-time 4K (`4096×2048`) panoramic SLAM at 30–44 FPS** steady-state (**18.6–24.3 ms** P50 frame latency) across all 5 SynPano scenes — **45.5× total / 133.5× steady-state faster** than `v1` at 4K on `example` (`11.1 s` vs. `506.4 s`).
+- **10.3× total / 13.1× steady-state speedup** across all 5 full SynPano scenes at `960×480` (**11–57 FPS**, mean **26.3 FPS**) while **improving keyframe ATE (`5.77 → 5.27 mm`, `-8.7%`)**, improving full-ERP PSNR (`29.33 → 29.42 dB`), SSIM (`0.864 → 0.873`), and LPIPS (`0.266 → 0.265`), and cutting map size by **34%** (`96k → 63k` Gaussians).
+- **Real-time 4K (`4096×2048`) panoramic SLAM at 28–40 FPS** steady-state (mean **31.3 FPS**, **19.2–25.0 ms** P50 frame latency, **9.36 mm** mean KF ATE) across all 5 SynPano scenes — **43.8× total / 126.4× steady-state faster** than `v1` at 4K on `example` (`11.55 s` vs. `506.42 s`, with **higher** full-ERP PSNR `27.18` vs. `26.74 dB` and lower KF ATE `4.61` vs. `8.41 mm`).
 - **Zero manual flags required:** `v2/slam.py` auto-configures based on image resolution (`width < 2048` uses full-resolution tracking/mapping with config-proportional mapping budget; `width >= 2048` enables the 3-level 4K CUDA-Graph pyramid, SE(3) constant-velocity prediction, and half-res chunked multi-view mapping).
 
 ## Key Engineering & Mathematical Upgrades over v1
@@ -17,6 +17,9 @@
    - Replaces `mp.spawn` + CUDA IPC serialization with a dedicated-stream threaded backend (`snapshot_for_frontend` precomputing frozen `cov3D`/`rgb`/`opacity`), pure-GPU panoramic point-cloud extraction, async pinned-memory image prefetching, and strict FP32 BiFuse inference.
 4. **Exact Panoramic Differentiation & `SO(3)` Precision Fixes**
    - Fixed upstream ODGS/v1 bugs in both `forward.cu`/`backward.cu` and `fast_engine.cu`: exact $J_o = W T \cdot \text{SQJ}$ covariance Jacobians, exact left-SE(3) rotation gradients (`p_c × gp` and `dJ₀ × j₀ + dJ₁ × j₁`), missing `/ denom²` in `dL_dtz`, swapped `(height, width)` arguments in `computeOmniCov2D`, pre-attenuation visibility (`T > 0.5`), and double-precision Rodrigues + Gram-Schmidt `SO(3)` projection in `applySE3Left` to eliminate cumulative float32 norm drift over long sequences.
+5. **Bounded Gaussian Anisotropy & Online `Sim(3)` Non-Keyframe Pose Propagation**
+   - Exact $J_o$ restores full-magnitude scale gradients; a volume-preserving log-scale anisotropy projection (`PANOGS_MAX_ANISO=2.0`) fused into the sparse GPU Adam step together with budget-matched scaling LR (`0.25×` at 960p, `1.0×` at 4K) and a panoramic initialization stall guard (`PANOGS_INIT_KF_STALL_FRAMES=15`) prevents needle splinters and map collapse on dense long sequences while preserving planar surface ellipses.
+   - `NonKFPosePropagator` (`utils/nonkf_pose_prop.py`, `PANOGS_NONKF_PROP=sim3_bridge`) records zero-sync relative tracking steps and propagates backend BA keyframe corrections online to both bracketed segments (two-sided baseline-scale + `SE(3)` geodesic closure) and trailing frames, cutting full-trajectory ATE by **62–75%** at 960p (`20.78 → 5.25 mm`, matching KF ATE) and **33%** at 4K.
 
 ---
 
@@ -78,6 +81,9 @@ All v2 settings are automatically selected from `Dataset.width` and `Training.ma
 | `PANOGS_STEADY_KF_ITERS` | `clamp(mapping_itr_num // 4, 10, 40)` | `10` (`8` in `ultra`) | Mapping iterations per steady-state keyframe |
 | `PANOGS_BACKEND_IDLE_MAX` | `clamp(mapping_itr_num // 8, 10, 20)` | `0` | Max idle mapping iterations between keyframes |
 | `PANOGS_MAP_SCALE_DIV` | `1` | `2` | Spatial downscale factor for steady-state mapping |
+| `PANOGS_MAX_ANISO` | `2.0` | `2.0` | Volume-preserving log-scale anisotropy bound (`<= 1.0` disables) |
+| `PANOGS_SCALING_LR_SCALE` | `0.25` | `1.0` | Scaling learning-rate multiplier matched to per-KF mapping budget |
+| `PANOGS_NONKF_PROP` | `sim3_bridge` | `sim3_bridge` | Online non-KF BA pose propagation (`none` / `ref_se3` / `se3_bridge` / `sim3_bridge`) |
 
 ---
 
@@ -89,8 +95,8 @@ All `v1` and `v2` results below are evaluated under the same settings on a singl
 
 | Dataset | Ver. | Time [s] ↓ | Steady FPS ↑ | KF ATE [mm] ↓ | Viewport (PSNR↑ / SSIM↑ / LPIPS↓) | Full-ERP (PSNR↑ / SSIM↑ / LPIPS↓) | Gaussians |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **SynPano Mean (5 scenes)** | v1 | 256.2 | 2.01 | **5.77** | **31.36** / 0.926 / 0.181 | 29.33 / 0.864 / 0.266 | 96,117 |
-| **SynPano Mean (5 scenes)** | **v2** | **20.7** (`12.4×`) | **31.33** (`15.6×`) | 7.41 | 31.10 / **0.927** / **0.174** | **29.68** / **0.874** / **0.244** | **40,689** (`-58%`) |
+| **SynPano Mean (5 scenes)** | v1 | 256.2 | 2.01 | 5.77 | **31.36** / 0.926 / **0.181** | 29.33 / 0.864 / 0.266 | 96,117 |
+| **SynPano Mean (5 scenes)** | **v2** | **24.9** (`10.3×`) | **26.25** (`13.1×`) | **5.27** | 31.19 / **0.927** / 0.187 | **29.42** / **0.873** / **0.265** | **63,200** (`-34%`) |
 
 ### 2. 4K (`4096×2048`, `pcd_ds=64`) Real-Time Panoramic SLAM
 
@@ -98,16 +104,16 @@ On `example` (80 frames @ `4096×2048`), direct `v1` vs. `v2` comparison on the 
 
 | Scene (4096×2048) | Ver. | Total Time [s] ↓ | Total FPS ↑ | Steady FPS ↑ | P50 Latency [ms] ↓ | KF ATE [mm] ↓ | Full-ERP (PSNR↑ / SSIM↑ / LPIPS↓) | Gaussians |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `example` (80f) | v1 | 506.42 | 0.16 | 0.28 | 4048.6 | 8.41 | **26.74** / 0.830 / 0.368 | 160,718 |
-| `example` (80f) | **v2** | **11.14** (`45.5×`) | **7.18** | **36.85** (`133.5×`) | **20.18** (`200.6×`) | **4.89** | 26.72 / **0.838** / **0.352** | **58,137** |
+| `example` (80f) | v1 | 506.42 | 0.16 | 0.28 | 4048.6 | 8.41 | 26.74 / 0.830 / 0.368 | 160,718 |
+| `example` (80f) | **v2** | **11.55** (`43.8×`) | **6.93** | **34.89** (`126.4×`) | **20.62** (`196.3×`) | **4.61** | **27.18** / **0.849** / **0.365** | **61,313** |
 
 All 5 full SynPano scenes at `4096×2048` (`v2`, zero manual flags):
 
 | Scene (Frames) | Total Time [s] ↓ | Total FPS ↑ | Steady FPS ↑ | P50 Latency [ms] ↓ | KF ATE [mm] ↓ | Viewport PSNR ↑ | Full-ERP (PSNR↑ / SSIM↑ / LPIPS↓) | Gaussians |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `livingroom` (196) | 16.73 | 11.71 | **32.12** | 22.98 | 6.66 | 30.89 | 29.56 / 0.887 / 0.181 | 132,523 |
-| `meetingroom` (499) | 25.40 | 19.65 | **30.45** | 24.25 | 17.94 | 22.44 | 24.42 / 0.815 / 0.402 | 88,923 |
-| `apartment` (217) | 17.54 | 12.38 | **31.29** | 23.12 | 5.94 | 26.82 | 27.56 / 0.849 / 0.234 | 117,293 |
-| `washroom` (551) | 20.19 | 27.29 | **44.31** | 18.63 | 7.63 | 34.01 | 30.72 / 0.913 / 0.243 | 148,309 |
-| `jodo` (511) | 26.33 | 19.41 | **32.05** | 23.78 | 21.92 | 21.99 | 24.24 / 0.813 / 0.320 | 47,170 |
-| **SynPano 4K Mean** | **21.24** | **18.09** | **34.04** | **22.55** | **12.02** | **27.23** | **27.30 / 0.855 / 0.276** | **106,844** |
+| `livingroom` (196) | 17.45 | 11.23 | **29.85** | 23.71 | 3.96 | 32.03 | 29.92 / 0.893 / 0.196 | 128,479 |
+| `meetingroom` (499) | 26.59 | 18.77 | **28.14** | 24.96 | 12.80 | 22.73 | 24.73 / 0.826 / 0.413 | 90,523 |
+| `apartment` (217) | 18.30 | 11.86 | **29.21** | 24.22 | 3.77 | 27.01 | 27.69 / 0.850 / 0.265 | 115,714 |
+| `washroom` (551) | 21.98 | 25.07 | **40.00** | 19.16 | 8.71 | 34.54 | 31.53 / 0.918 / 0.255 | 153,608 |
+| `jodo` (511) | 28.16 | 18.15 | **29.45** | 24.71 | 17.56 | 24.73 | 26.40 / 0.846 / 0.321 | 115,676 |
+| **SynPano 4K Mean** | **22.50** | **17.01** | **31.33** | **23.35** | **9.36** | **28.21** | **28.05 / 0.867 / 0.290** | **120,800** |

@@ -40,9 +40,14 @@ class SLAM:
         os.environ.setdefault("PANOGS_SKIP_MID_ATE", "1")
         os.environ.setdefault("PANOGS_INIT_IDLE_MAX", "0")
         os.environ.setdefault("PANOGS_MAP_VIEW_CHUNK", "2")
+        os.environ.setdefault("PANOGS_MAX_ANISO", "2.0")
+        os.environ.setdefault("PANOGS_NONKF_PROP", "sim3_bridge")
+        os.environ.setdefault("PANOGS_NONKF_ONLINE", "1")
+        os.environ.setdefault("PANOGS_INIT_KF_STALL_FRAMES", "15")
 
         if width >= 2048:
             # High-res / 4K real-time engine: 3-level CUDA-Graph pyramid + CV prediction + half-res mapping
+            os.environ.setdefault("PANOGS_SCALING_LR_SCALE", "1.0")
             os.environ.setdefault("PANOGS_PYRAMID_TRACK", "1")
             os.environ.setdefault("PANOGS_PYRAMID_INIT_SCHEDULE", "45,10,4")
             os.environ.setdefault("PANOGS_PYRAMID_LRS", "1.0,0.35,0.12")
@@ -79,6 +84,7 @@ class SLAM:
             os.environ.setdefault("PANOGS_PYRAMID_TRACK", "0")
             os.environ.setdefault("PANOGS_MAP_SCALE_DIV", "1")
             os.environ.setdefault("PANOGS_MAP_POSE_LR_SCALE", "0.5")
+            os.environ.setdefault("PANOGS_SCALING_LR_SCALE", "0.25")
             os.environ.setdefault("PANOGS_STEADY_KF_ITERS", str(steady_kf))
             os.environ.setdefault("PANOGS_BACKEND_IDLE_MAX", str(steady_idle))
 

@@ -1,3 +1,4 @@
+import math
 import random
 import time
 import numpy as np
@@ -6,6 +7,32 @@ import os
 import torch
 import torch.multiprocessing as mp
 from tqdm import tqdm
+
+
+def _get_max_log_aniso() -> float:
+    s = os.environ.get("PANOGS_MAX_ANISO", "")
+    if not s:
+        return 0.0
+    try:
+        r = float(s)
+    except ValueError:
+        return 0.0
+    return math.log(r) if r > 1.0 else 0.0
+
+
+def project_max_log_aniso_inplace(scaling_raw: torch.Tensor, max_log_aniso: float) -> None:
+    """Volume-preserving log-scale anisotropy projection: caps exp(max - min) <= exp(max_log_aniso)."""
+    if max_log_aniso <= 0.0 or scaling_raw.numel() == 0:
+        return
+    with torch.no_grad():
+        umax = scaling_raw.max(dim=1, keepdim=True).values
+        umin = scaling_raw.min(dim=1, keepdim=True).values
+        spread = umax - umin
+        over = spread > max_log_aniso
+        if torch.any(over):
+            umean = scaling_raw.mean(dim=1, keepdim=True)
+            shrink = torch.where(over, max_log_aniso / spread.clamp_min(1e-8), torch.ones_like(spread))
+            scaling_raw.copy_(umean + shrink * (scaling_raw - umean))
 
 from gaussian_splatting.gaussian_renderer import render
 from gaussian_splatting.utils.loss_utils import l1_loss, ssim
@@ -326,6 +353,7 @@ class BackEnd(mp.Process):
                     self.gaussians.reset_opacity()
 
                 self.gaussians.optimizer.step()
+                project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
 
         self.occ_aware_visibility[cur_frame_idx] = (n_touched > 0).long()
@@ -599,6 +627,7 @@ class BackEnd(mp.Process):
                             g.mul_(clip_coef)
 
                 self.gaussians.optimizer.step()
+                project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(self.iteration_count)
                 self.keyframe_optimizers.step()
@@ -948,6 +977,7 @@ class BackEnd(mp.Process):
                     radii[visibility_filter],
                 )
                 self.gaussians.optimizer.step()
+                project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(iteration)
         # Drop the transient render buffers of the last iteration before the

@@ -24,6 +24,7 @@ from gui import gui_utils
 from utils.camera_utils import Camera
 from utils.eval_utils import eval_ate, save_gaussians
 from utils.logging_utils import Log
+from utils.nonkf_pose_prop import NonKFPosePropagator
 from utils.multiprocessing_utils import clone_obj
 from utils.pose_utils import update_pose
 from utils.slam_utils import (
@@ -132,6 +133,8 @@ class FrontEnd(mp.Process):
         self.velocity_R = None  # rotation velocity (lie algebra)
         self._vel_hist = []     # [(frame_idx, R_track_clone, T_track_clone), ...]
         self.filter_alpha = config.get("Training", {}).get("velocity_filter_alpha", 0.2)  # filter coefficient
+        self._nonkf_prop = NonKFPosePropagator(os.environ.get("PANOGS_NONKF_PROP", "none"))
+        self._nonkf_online = os.environ.get("PANOGS_NONKF_ONLINE", "1") == "1"
         
         # Depth estimator
         self.depth_estimator = None
@@ -665,6 +668,7 @@ class FrontEnd(mp.Process):
         self.velocity_T = None
         self.velocity_R = None
         self._vel_hist = []
+        self._nonkf_prop.reset()
         
         # remove everything from the queues
         while not self.backend_queue.empty():
@@ -759,6 +763,8 @@ class FrontEnd(mp.Process):
         self.profiler.start("tracking_pose_init")
         prev_idx = cur_frame_idx - self.use_every_n_frames
         prev = self.cameras[prev_idx]
+        prev_R_snap = prev.R.detach().clone()
+        prev_T_snap = prev.T.detach().clone()
         cv_used = False
         use_cv = os.environ.get("PANOGS_CV_PREDICT", "0") == "1"
         cv_in_init = os.environ.get("PANOGS_CV_IN_INIT", "0") == "1"
@@ -915,6 +921,7 @@ class FrontEnd(mp.Process):
                     self._vel_hist.append((cur_frame_idx, viewpoint.R.detach().clone(), viewpoint.T.detach().clone()))
                     if len(self._vel_hist) > 4:
                         self._vel_hist.pop(0)
+                    self._nonkf_prop.record_step(prev_idx, prev_R_snap, prev_T_snap, cur_frame_idx, viewpoint.R, viewpoint.T)
             finally:
                 if busy_evt is not None and not was_busy:
                     busy_evt.clear()
@@ -1057,9 +1064,7 @@ class FrontEnd(mp.Process):
         self.profiler.start("tracking_median_depth")
         self.median_depth = get_median_depth(depth, opacity)
         self.profiler.end()
-        
-        
-        
+        self._nonkf_prop.record_step(prev_idx, prev_R_snap, prev_T_snap, cur_frame_idx, viewpoint.R, viewpoint.T)
         return render_pkg
 
     def save_pose_as_json(self, filepath, cam_dict):
@@ -1226,6 +1231,11 @@ class FrontEnd(mp.Process):
                 kf_T.record_stream(cur_s)
             self.cameras[kf_id].update_RT(kf_R, kf_T)
         if len(keyframes) > 0:
+            # Propagate BA keyframe pose corrections to bracketed & trailing non-keyframes
+            if self._nonkf_online:
+                self._nonkf_prop.propagate(
+                    self.cameras, self.kf_indices, updated_kfs=[kf_id for kf_id, _, _ in keyframes]
+                )
             # Invalidate pre-BA tracking velocity history so BA pose corrections never leak as fake motion
             self._vel_hist.clear()
 
@@ -1305,6 +1315,8 @@ class FrontEnd(mp.Process):
                         raise RuntimeError(
                             f"Final backend keyframe drain timed out with {self.requested_keyframe} pending keyframes"
                         )
+                    # Final full-trajectory propagation against final BA-converged keyframes
+                    self._nonkf_prop.propagate(self.cameras, self.kf_indices, updated_kfs=None)
                     if self.save_results:
                         # Evaluate ATE
                         eval_ate(
@@ -1447,9 +1459,15 @@ class FrontEnd(mp.Process):
                         union = torch.logical_or(cur_b, last_b).sum()
                         intersection = torch.logical_and(cur_b, last_b).sum()
                         point_ratio = float((intersection.float() / union.float().clamp_min(1.0)).item())
-                        create_kf = (
-                            check_time
-                            and point_ratio < self.config["Training"]["kf_overlap"] )
+                        stall_frames = int(os.environ.get("PANOGS_INIT_KF_STALL_FRAMES", "0"))
+                        if stall_frames > 0 and (cur_frame_idx - last_keyframe_idx) >= stall_frames:
+                            create_kf = check_time and (
+                                create_kf or point_ratio < self.config["Training"]["kf_overlap"]
+                            )
+                        else:
+                            create_kf = (
+                                check_time
+                                and point_ratio < self.config["Training"]["kf_overlap"] )
 
                     if self.single_thread:
                         create_kf = check_time and create_kf

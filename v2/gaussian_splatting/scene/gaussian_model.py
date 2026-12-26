@@ -755,7 +755,9 @@ class GaussianModel:
             },
             {
                 "params": [self._scaling],
-                "lr": training_args.scaling_lr * self.spatial_lr_scale,
+                "lr": training_args.scaling_lr
+                * self.spatial_lr_scale
+                * float(os.environ.get("PANOGS_SCALING_LR_SCALE", "1.0")),
                 "name": "scaling",
             },
             {

@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/c9a58b97-0ae1-4cf7-a70d-96b524f3628c
 
 ## News
 
-- **[2026.12]** 🚀 **PanoGS-SLAM v2** is released! Coexisting alongside `v1/` in this repository, `v2/` introduces a zero-sync panoramic CUDA-Graph tracking & fused multi-view mapping engine, delivering **12–16× speedup** at 960×480 (**14–67 FPS**) and **30–44 FPS real-time 4K (`4096×2048`)** panoramic SLAM. See [`v2/README.md`](v2/README.md) for details and benchmarks.
+- **[2026.12]** 🚀 **PanoGS-SLAM v2** is released! Coexisting alongside `v1/` in this repository, `v2/` introduces a zero-sync panoramic CUDA-Graph tracking & fused multi-view mapping engine with bounded Gaussian anisotropy and online `Sim(3)` non-keyframe pose propagation, delivering **10–13× speedup** at 960×480 (**11–57 FPS**, lower mean ATE than `v1`) and **28–40 FPS real-time 4K (`4096×2048`)** panoramic SLAM. See [`v2/README.md`](v2/README.md) for details and benchmarks.
 - **[2026]** 🎉 **PanoGS-SLAM** has been accepted to **IROS 2026**! The published proceedings paper is now available on [IEEE Xplore](https://doi.org/10.1109/IROS61738.2026.11777007) (`pp. 6705–6712`) and [arXiv](https://arxiv.org/abs/2609.17387).
 
 ## Repository Structure (`v1` & `v2`)
@@ -36,7 +36,7 @@ This branch hosts both the original IROS 2026 implementation (**`v1/`**) and the
 | Version | Directory | Description | Guide & Benchmarks |
 |---|---|---|---|
 | **v1 (Original Paper)** | [`v1/`](v1/) | Original IROS 2026 PanoGS-SLAM implementation (`main` branch code with minimal CUDA 12/13 & Python compatibility fixes). | [`v1/README.md`](v1/README.md) |
-| **v2 (Real-Time / 4K)** | [`v2/`](v2/) | Accelerated panoramic CUDA-Graph tracking & fused multi-view mapping engine: **12–16× faster** at 960×480 (**14–67 FPS**) and **30–44 FPS real-time at 4K (4096×2048)** with zero manual flags. | [`v2/README.md`](v2/README.md) |
+| **v2 (Real-Time / 4K)** | [`v2/`](v2/) | Accelerated panoramic CUDA-Graph tracking & fused multi-view mapping engine: **10–13× faster** at 960×480 (**11–57 FPS**, beating `v1` mean ATE) and **28–40 FPS real-time at 4K (4096×2048)** with zero manual flags. | [`v2/README.md`](v2/README.md) |
 
 ```text
 PanoGS-SLAM/
@@ -111,7 +111,7 @@ Images are resized by the loader to the `width` / `height` specified in the conf
 
 | Benchmark | Native resolution | Paper config resolution (`v1` & `v2`) | High-res real-time (`v2`) |
 |---|---|---|---|
-| SynPano | 1920 × 960 | **960 × 480** (`images_small/` or `images/`) | **4096 × 2048** (30–44 FPS) |
+| SynPano | 1920 × 960 | **960 × 480** (`images_small/` or `images/`) | **4096 × 2048** (28–40 FPS) |
 | PALVIO | 1024 × 512 | **1024 × 512** (native) | — |
 
 ### Expected layout

@@ -1826,6 +1826,28 @@ __device__ __forceinline__ void adamUpdateScalar(
     param -= lr * (m_new / bc1) / (sqrtf(v_new / bc2) + eps);
 }
 
+static inline float getMaxLogAniso() {
+    const char* s = std::getenv("PANOGS_MAX_ANISO");
+    if (!s || !s[0]) return 0.0f;
+    float r = std::strtof(s, nullptr);
+    return (r > 1.0f) ? logf(r) : 0.0f;
+}
+
+__device__ __forceinline__ void projectMaxLogAniso(float* sc, float max_log_aniso) {
+    if (max_log_aniso <= 0.0f) return;
+    const float u0 = sc[0], u1 = sc[1], u2 = sc[2];
+    const float umax = fmaxf(u0, fmaxf(u1, u2));
+    const float umin = fminf(u0, fminf(u1, u2));
+    const float spread = umax - umin;
+    if (spread > max_log_aniso) {
+        const float umean = (u0 + u1 + u2) * (1.0f / 3.0f);
+        const float shrink = max_log_aniso / spread;
+        sc[0] = umean + shrink * (u0 - umean);
+        sc[1] = umean + shrink * (u1 - umean);
+        sc[2] = umean + shrink * (u2 - umean);
+    }
+}
+
 // FUSED Multi-View Backward + Cov3D/Activation Backward (ONCE per Gaussian!) + Densification Stats + Sparse GPU Adam!
 __global__ void fusedBatchedMapBackwardAndSparseAdamCUDA(
     int B, int P, int W, int H,
@@ -1856,7 +1878,8 @@ __global__ void fusedBatchedMapBackwardAndSparseAdamCUDA(
     float* __restrict__ m_rot, float* __restrict__ v_rot,
     int adam_step,
     float lr_xyz, float lr_dc, float lr_op, float lr_sc, float lr_rot,
-    float lambda_iso
+    float lambda_iso,
+    float max_log_aniso = 0.0f
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const bool valid = (idx < P);
@@ -2104,6 +2127,7 @@ __global__ void fusedBatchedMapBackwardAndSparseAdamCUDA(
     adamUpdateScalar(scaling_raw[3*idx+0], m_sc[3*idx+0], v_sc[3*idx+0], g_scale_act[0] * sx, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+1], m_sc[3*idx+1], v_sc[3*idx+1], g_scale_act[1] * sy, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+2], m_sc[3*idx+2], v_sc[3*idx+2], g_scale_act[2] * sz, lr_sc, bc1, bc2, adam_eps);
+    projectMaxLogAniso(&scaling_raw[3*idx], max_log_aniso);
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         adamUpdateScalar(rotation_raw[4*idx+k], m_rot[4*idx+k], v_rot[4*idx+k], g_rot_raw[k], lr_rot, bc1, bc2, adam_eps);
@@ -2315,7 +2339,8 @@ __global__ void fusedMapFinalizeSparseAdamCUDA(
     float* __restrict__ m_rot, float* __restrict__ v_rot,
     int adam_step,
     float lr_xyz, float lr_dc, float lr_op, float lr_sc, float lr_rot,
-    float lambda_iso
+    float lambda_iso,
+    float max_log_aniso = 0.0f
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= P) return;
@@ -2417,6 +2442,7 @@ __global__ void fusedMapFinalizeSparseAdamCUDA(
     adamUpdateScalar(scaling_raw[3*idx+0], m_sc[3*idx+0], v_sc[3*idx+0], g_scale_act[0] * sx, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+1], m_sc[3*idx+1], v_sc[3*idx+1], g_scale_act[1] * sy, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+2], m_sc[3*idx+2], v_sc[3*idx+2], g_scale_act[2] * sz, lr_sc, bc1, bc2, adam_eps);
+    projectMaxLogAniso(&scaling_raw[3*idx], max_log_aniso);
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         adamUpdateScalar(rotation_raw[4*idx+k], m_rot[4*idx+k], v_rot[4*idx+k], g_rot_raw[k], lr_rot, bc1, bc2, adam_eps);
@@ -3555,7 +3581,7 @@ std::tuple<torch::Tensor, torch::Tensor> FastMultiViewMappingStepCUDA(
         m_op.data_ptr<float>(), v_op.data_ptr<float>(),
         m_sc.data_ptr<float>(), v_sc.data_ptr<float>(),
         m_rot.data_ptr<float>(), v_rot.data_ptr<float>(),
-        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso);
+        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso, getMaxLogAniso());
 
     // 8. Batched KF Pose+Exposure Adaptive Grad Clip + Adam + SE(3) Update!
     fusedBatchedKFAdamSE3CUDA<<<1, 32, 0, stream>>>(
@@ -3844,7 +3870,7 @@ torch::Tensor FastMVMapFinishCUDA(
         m_op.data_ptr<float>(), v_op.data_ptr<float>(),
         m_sc.data_ptr<float>(), v_sc.data_ptr<float>(),
         m_rot.data_ptr<float>(), v_rot.data_ptr<float>(),
-        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso);
+        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso, getMaxLogAniso());
 
     fusedBatchedKFAdamSE3CUDA<<<1, 32, 0, stream>>>(
         B, vp.d_loss_rows, vp.d_dL_dtau, vp.d_dL_dexp_rows,
