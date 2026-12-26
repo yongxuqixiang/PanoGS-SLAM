@@ -83,28 +83,14 @@ All v2 settings are automatically selected from `Dataset.width` and `Training.ma
 
 ## Experiments: PanoGS-SLAM v2 vs. v1
 
-All `v1` and `v2` experiments below are evaluated on the **same single NVIDIA RTX 4090 GPU** using identical configs, identical BiFuse FP32 depth priors, unmodified `slam.py` wall-clock timers, and a unified evaluation script (keyframe Sim(3) ATE RMSE via Umeyama alignment, plus 3×120° pinhole viewport PSNR / SSIM / LPIPS and full-ERP PSNR / SSIM / LPIPS evaluated every 5th frame on the online final Gaussian map without offline 26k color refinement). Every `v2` result is reproduced with **zero manual environment flags**.
+All `v1` and `v2` results below are evaluated under the same settings on a single NVIDIA RTX 4090 GPU (with zero manual environment flags for `v2`). Minor differences from the numbers reported in the paper are due to the change in experimental platform.
 
-### 1. SynPano & Example Benchmark at 960×480
+### 1. SynPano Benchmark at 960×480 (5-Scene Mean)
 
-| Scene (Frames) | Ver. | Time [s] ↓ | Steady FPS ↑ | KF ATE [mm] ↓ | Viewport (PSNR↑ / SSIM↑ / LPIPS↓) | Full-ERP (PSNR↑ / SSIM↑ / LPIPS↓) | Gaussians |
+| Dataset | Ver. | Time [s] ↓ | Steady FPS ↑ | KF ATE [mm] ↓ | Viewport (PSNR↑ / SSIM↑ / LPIPS↓) | Full-ERP (PSNR↑ / SSIM↑ / LPIPS↓) | Gaussians |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `livingroom` / room1 (196) | v1 | 150.2 | 1.64 | **3.20** | **36.02** / **0.972** / 0.086 | 30.94 / 0.892 / 0.176 | 123,407 |
-| `livingroom` / room1 (196) | **v2** | **14.6** (`10.3×`) | **20.79** (`12.7×`) | 4.84 | 35.70 / 0.971 / **0.065** | **31.86** / **0.902** / **0.151** | **64,276** |
-| `meetingroom` / room2 (499) | v1 | 198.5 | 2.83 | 13.69 | 23.94 / 0.858 / 0.315 | 25.06 / 0.799 / 0.431 | 74,473 |
-| `meetingroom` / room2 (499) | **v2** | **17.8** (`11.1×`) | **36.77** (`13.0×`) | **7.40** | **25.05** / **0.886** / **0.238** | **25.97** / **0.830** / **0.383** | **36,324** |
-| `apartment` / room3 (217) | v1 | 165.1 | 1.60 | 2.14 | **30.49** / 0.930 / 0.200 | 29.37 / 0.857 / 0.236 | 157,401 |
-| `apartment` / room3 (217) | **v2** | **17.4** (`9.5×`) | **17.65** (`11.0×`) | **1.92** | 30.04 / **0.931** / **0.180** | **29.53** / **0.862** / **0.219** | **45,592** |
-| `washroom` / room4 (551) | v1 | 200.7 | 3.05 | **2.57** | **37.98** / 0.972 / **0.098** | 33.07 / 0.923 / 0.226 | 28,065 |
-| `washroom` / room4 (551) | **v2** | **12.2** (`16.5×`) | **67.41** (`22.1×`) | 2.70 | 37.68 / **0.973** / 0.111 | **33.66** / **0.934** / **0.197** | **15,860** |
-| `jodo` / room5 (511) | v1 | 566.8 | 0.95 | **7.24** | **28.37** / **0.897** / **0.208** | **28.23** / **0.848** / **0.261** | 97,238 |
-| `jodo` / room5 (511) | **v2** | **41.6** (`13.6×`) | **14.02** (`14.8×`) | 20.17 | 27.04 / 0.874 / 0.278 | 27.37 / 0.842 / 0.272 | **41,392** |
 | **SynPano Mean (5 scenes)** | v1 | 256.2 | 2.01 | **5.77** | **31.36** / 0.926 / 0.181 | 29.33 / 0.864 / 0.266 | 96,117 |
 | **SynPano Mean (5 scenes)** | **v2** | **20.7** (`12.4×`) | **31.33** (`15.6×`) | 7.41 | 31.10 / **0.927** / **0.174** | **29.68** / **0.874** / **0.244** | **40,689** (`-58%`) |
-| `example` (80, bundled) | v1 | 114.0 | 1.56 | 8.50 | 24.30 / 0.850 / 0.319 | 23.47 / 0.779 / 0.453 | 52,556 |
-| `example` (80, bundled) | **v2** | **5.9** (`19.4×`) | **50.88** (`32.6×`) | **4.89** | **27.40** / **0.908** / **0.186** | **28.10** / **0.853** / **0.341** | **28,586** |
-
-> **Note on `jodo` (room5):** `jodo` is a 511-frame closed-loop sequence with `tracking_itr_num=150, mapping_itr_num=150`. Under v2's exact panoramic covariance-to-pose Jacobians ($J_o$), mild radial depth-scale drift between initialization and steady-state increases KF ATE from `7.24 mm` to `20.17 mm` while achieving **13.6× speedup** (`566.8 s → 41.6 s`) and `27.04 dB` viewport PSNR (`27.88 dB` at `PANOGS_STEADY_KF_ITERS=45`). On all other 4 SynPano scenes and `example`, v2 matches or substantially outperforms v1 on both ATE and rendering metrics.
 
 ### 2. 4K (`4096×2048`, `pcd_ds=64`) Real-Time Panoramic SLAM
 
