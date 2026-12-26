@@ -1,4 +1,3 @@
-
 <p align="center">
   <h1 align="center">PanoGS-SLAM</h1>
 
@@ -24,41 +23,72 @@ https://github.com/user-attachments/assets/c9a58b97-0ae1-4cf7-a70d-96b524f3628c
 
 **PanoGS-SLAM** is a real-time SLAM system that reconstructs scenes with 3D Gaussian Splatting from **360° panoramic images**. It is the first panoramic dense SLAM system built on 3D Gaussian Splatting, performing differentiable rendering and pose optimization directly in the spherical domain.
 
-## Installation
+## Repository Structure (`v1` & `v2`)
 
-Requirements: NVIDIA GPU (CUDA 11.6), [Anaconda](https://www.anaconda.com/).
+This branch hosts both the original IROS 2026 implementation (**`v1/`**) and the accelerated real-time / 4K engine (**`v2/`**) side by side, sharing the bundled example dataset (`datasets/example/`) and media assets:
+
+| Version | Directory | Description | Guide & Benchmarks |
+|---|---|---|---|
+| **v1 (Original Paper)** | [`v1/`](v1/) | Original IROS 2026 PanoGS-SLAM implementation (`main` branch code with minimal CUDA 12/13 & Python compatibility fixes). | [`v1/README.md`](v1/README.md) |
+| **v2 (Real-Time / 4K)** | [`v2/`](v2/) | Accelerated panoramic CUDA-Graph tracking & fused multi-view mapping engine: **12–16× faster** at 960×480 (**14–67 FPS**) and **30–44 FPS real-time at 4K (4096×2048)** with zero manual flags. | [`v2/README.md`](v2/README.md) |
+
+```text
+PanoGS-SLAM/
+├── v1/                 # Original PanoGS-SLAM (IROS 2026)
+├── v2/                 # Accelerated PanoGS-SLAM v2 (960p & 4K real-time)
+├── datasets/example/   # Shared bundled example sequence (80 frames @ 960x480)
+├── media/              # Shared demo & teaser media
+├── BiFuse_Pretrained.pkl  # (Download separately; automatically shared by v1/ and v2/)
+├── Dependencies.md
+└── LICENSE
+```
+
+> **Tip:** Both `v1/` and `v2/` automatically look for `datasets/...` and `BiFuse_Pretrained.pkl` in their own directory first and then in the repository root (`../`), so you only need to download `BiFuse_Pretrained.pkl` and benchmarks once into the repository root.
+
+---
+
+## Using `v1` (Original Paper Implementation)
+
+See [`v1/README.md`](v1/README.md) for standalone instructions.
 
 ```bash
-# 1. Clone the repository (BiFuse is bundled, no submodules needed)
-git clone https://github.com/yongxuqixiang/PanoGS-SLAM.git
-cd PanoGS-SLAM
-
-# 2. Create the conda environment
+# 1. Create environment (or reuse an existing PyTorch + CUDA environment)
+cd v1
 conda env create -f environment.yml
 conda activate panogs
 
-# 3. Compile the CUDA rasterizers
-pip install submodules/odgs-gaussian-rasterization
-pip install submodules/simple-knn
+# 2. Build CUDA extensions for v1
+pip install --no-build-isolation submodules/odgs-gaussian-rasterization
+pip install --no-build-isolation submodules/simple-knn
 
-# 4. Download the BiFuse pretrained weights (~1 GB) for panoramic depth priors
-#    from https://github.com/yuhsuanyeh/BiFuse and place it in the repo root as:
-#    BiFuse_Pretrained.pkl
+# 3. Download BiFuse_Pretrained.pkl (~1 GB) from https://github.com/yuhsuanyeh/BiFuse
+#    and place it in the repository root (or inside v1/)
+
+# 4. Run on the bundled example sequence
+python slam.py --config configs/pano/example.yaml          # GUI
+python slam.py --config configs/pano/example.yaml --eval   # Headless evaluation
 ```
 
-## Quick Start
+## Using `v2` (Real-Time & 4K Accelerated Engine)
 
-A small example sequence (SynPano *meetingroom*, first 80 frames @ 960×480) ships with the repository, so you can verify the installation without downloading any dataset:
+See [`v2/README.md`](v2/README.md) for architecture highlights, 4K presets, and full **v2 vs. v1** benchmarks on the PanoGS-SLAM paper datasets.
+
+> **Important:** `v1` and `v2` both provide the `odgs_gaussian_rasterization` CUDA extension (`v2` adds fused tracking/mapping kernels and exact panoramic backward fixes). Install `v2`'s extensions inside a separate conda environment (or build in-place via `setup.py build_ext --inplace` in each directory) so `v1` and `v2` do not overwrite each other's compiled `.so`.
 
 ```bash
-# Run the bundled example (GUI)
-python slam.py --config configs/pano/example.yaml
+cd v2
+# Build CUDA extensions in-place (cleanest when keeping v1 and v2 in the same conda env)
+(cd submodules/odgs-gaussian-rasterization && python setup.py build_ext --inplace)
+(cd submodules/simple-knn && python setup.py build_ext --inplace)
 
-# Run in evaluation mode (no GUI; ATE + rendering metrics, results saved under results/)
-python slam.py --config configs/pano/example.yaml --eval
+# Run on the bundled example or any SynPano scene (v2 engine auto-configures for 960p and 4K)
+python slam.py --config configs/pano/example.yaml
+python slam.py --config configs/pano/SynPano_livingroom.yaml --eval
 ```
 
 > Note: `--eval` enables [Weights & Biases](https://wandb.ai/) logging. If you do not have a wandb account, run with `WANDB_MODE=disabled` to skip it.
+
+---
 
 ## Data Preparation
 
@@ -67,77 +97,34 @@ python slam.py --config configs/pano/example.yaml --eval
 PanoGS-SLAM is evaluated on two panoramic benchmarks:
 
 - **[SynPano](https://github.com/guoxf304/SynPano-Dataset)** — synthetic indoor rooms rendered as 360°×180° equirectangular panoramas (native ERP format).
-- **[PALVIO](https://github.com/flysoaryun/LF-VIO)** — real aerial sequences from a panoramic annular lens (PAL) camera (360°×[40°,120°] FoV). The PALVIO sequences need to be converted from native PAL frames to equirectangular panoramas first; `tools/format.py` and `tools/ID_format.py` show the expected JSON formats for the converted data.
+- **[PALVIO](https://github.com/flysoaryun/LF-VIO)** — real aerial sequences from a panoramic annular lens (PAL) camera (360°×[40°,120°] FoV). PALVIO sequences need to be converted from native PAL frames to equirectangular panoramas first; `tools/format.py` and `tools/ID_format.py` show the expected JSON formats for the converted data.
 
 ### Image resolution
 
 Images are resized by the loader to the `width` / `height` specified in the config, so both full-resolution and pre-downscaled folders work out of the box:
 
-| Benchmark | Native resolution | **Resolution used in our experiments / configs** |
-|---|---|---|
-| SynPano | 1920 × 960 | **960 × 480** (2× downscale, `images_small/`) |
-| PALVIO | 1024 × 512 | **1024 × 512** (native) |
-
-> For SynPano we run all experiments at 960 × 480: we use the provided downscaled `images_small/` folder (or equivalently point `dataset_path_image` to the full-res `images/` — the loader resizes automatically). The bundled `datasets/example` follows the same 960 × 480 setting.
+| Benchmark | Native resolution | Paper config resolution (`v1` & `v2`) | High-res real-time (`v2`) |
+|---|---|---|---|
+| SynPano | 1920 × 960 | **960 × 480** (`images_small/` or `images/`) | **4096 × 2048** (30–44 FPS) |
+| PALVIO | 1024 × 512 | **1024 × 512** (native) | — |
 
 ### Expected layout
 
-PanoGS-SLAM consumes panoramic image sequences with extrinsics in the layout below (see `utils/dataset.py: PanoramicDataset`):
+Place datasets under the repository root `datasets/` (both `v1/` and `v2/` discover `../datasets/` automatically):
 
-```
+```text
 datasets/<scene>/
 ├── data_extrinsics_sorted.json    # camera extrinsics (rotation + center)
 ├── data_views_sorted.json         # view list (filename + pose id)
-├── groundtruth.txt                # (optional) GT trajectory for ATE, TUM-like:
-│                                  #   # frame_id image_name x y z qx qy qz qw
+├── groundtruth.txt                # (optional) GT trajectory for ATE, TUM-like
 └── images/                        # equirectangular RGB frames
 ```
-
-Place each benchmark under `datasets/` (the configs expect `datasets/SynPano/<scene>` and `datasets/PALVIO/<IDxx>`) and point `Dataset.dataset_path` / `dataset_path_image` of the corresponding config to your location.
 
 `Dataset.mask_path` optionally masks out invalid pixels — it is **required for PALVIO** (the PAL camera has ~25% blind-zone pixels; use the bundled `mask/mask.png`). `tools/generate_border_mask.py` can generate masks for other cameras.
 
 Classic benchmark datasets (TUM / Replica / EuRoC) are still supported via the scripts in `scripts/`.
 
-## Running
-
-Each benchmark sequence ships with a ready-to-use config under `configs/pano/`:
-
-```
-configs/pano/
-├── base_config.yaml            # shared defaults, inherited by all scenes
-├── example.yaml                # bundled example sequence (see Quick Start)
-├── PALVIO.yaml                 # all PALVIO sequences (ID01–ID10): change dataset_path only
-├── SynPano_apartment.yaml      # SynPano room3
-├── SynPano_livingroom.yaml     # SynPano room1
-├── SynPano_meetingroom.yaml    # SynPano room2
-├── SynPano_washroom.yaml       # SynPano room4
-└── SynPano_jodo.yaml           # SynPano room5
-```
-
-```bash
-# PALVIO (e.g. ID02): edit dataset_path/dataset_path_image in PALVIO.yaml
-python slam.py --config configs/pano/PALVIO.yaml --eval
-
-# SynPano (e.g. meetingroom)
-python slam.py --config configs/pano/SynPano_meetingroom.yaml --eval
-```
-
-Results (trajectory, rendering metrics, Gaussian maps) are saved under `results/`.
-
-### Evaluation
-
-- **ATE** is computed automatically at the end of a run (see `utils/eval_utils.py: eval_ate`), or offline with `tools/eval.py` (evo-based).
-- **Rendering metrics** (PSNR / SSIM / LPIPS) over the final Gaussian map can also be evaluated offline from saved outputs:
-
-```bash
-python tools/eval_panoramic_rendering_metrics.py \
-    --traj_file  <results/.../trj_XXXX.json> \
-    --ply_file   <results/.../final_after_opt.ply> \
-    --image_dir  datasets/<scene>/images \
-    --output_dir eval_output \
-    --use_viewport_psnr   # 3x 120° pinhole viewports (paper protocol)
-```
+---
 
 ## Acknowledgements
 
@@ -165,4 +152,4 @@ If you find PanoGS-SLAM useful in your research, please cite:
 
 ## License
 
-The code derived from 3D Gaussian Splatting is licensed for **non-commercial, research purposes only** (see `gaussian_splatting/LICENSE.md` and [Dependencies.md](Dependencies.md)). Other components follow their respective licenses.
+The code derived from 3D Gaussian Splatting is licensed for **non-commercial, research purposes only** (see `v1/gaussian_splatting/LICENSE.md`, `v2/gaussian_splatting/LICENSE.md`, and [Dependencies.md](Dependencies.md)). Other components follow their respective licenses.

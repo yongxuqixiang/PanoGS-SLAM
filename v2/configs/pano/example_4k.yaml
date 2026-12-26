@@ -1,0 +1,31 @@
+# PanoGS-SLAM v2 – 4K real-time bundled example (SynPano meetingroom, first 80 frames @ 4096x2048)
+#
+# Quick start:
+#   python slam.py --config configs/pano/example_4k.yaml
+#   WANDB_MODE=disabled python slam.py --config configs/pano/example_4k.yaml --eval
+#
+# PanoGS-SLAM v2 automatically enables the 4K real-time engine (3-level CUDA-Graph pyramid,
+# constant-velocity pose prediction, and half-res chunked multi-view mapping) whenever width >= 2048.
+# Optional presets: PANOGS_4K_REALTIME=hq | fast | ultra
+
+inherit_from: "configs/pano/base_config.yaml"
+
+Dataset:
+  dataset_path: "datasets/example"
+  dataset_path_image: "datasets/example/images"
+  mask_path:
+
+  fovx: 360
+  fovy: 180
+  width: 4096
+  height: 2048
+
+  opacity_region_boost: 1.0
+  pcd_downsample: 64
+  pcd_downsample_init: 64
+
+Training:
+  tracking_itr_num: 50
+  mapping_itr_num: 80
+  gaussian_update_every: 80
+  gaussian_update_offset: 40

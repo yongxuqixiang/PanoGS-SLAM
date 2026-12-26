@@ -1,6 +1,8 @@
 # Datasets: the bundled example is uploaded, other datasets download separately (see README)
 datasets/*
 !datasets/example/
+v1/datasets/
+v2/datasets/
 data/
 
 # Pretrained weights (~1 GB, download separately, see README)
@@ -13,13 +15,18 @@ eval_output/
 logs/
 wandb/
 
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
+# Compiled extensions & build artifacts
+*.so
+*.pyd
+*.o
 build/
 dist/
 .eggs/
+*.egg-info/
+
+# Python
+__pycache__/
+*.py[cod]
 
 # IDE / OS
 .vscode/
