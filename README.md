@@ -31,11 +31,11 @@ https://github.com/user-attachments/assets/c9a58b97-0ae1-4cf7-a70d-96b524f3628c
 
 ## Repository Structure (`v1` & `v2`)
 
-This branch hosts both the original IROS 2026 implementation (**`v1/`**) and the accelerated real-time / 4K engine (**`v2/`**) side by side, sharing the bundled example dataset (`datasets/example/`) and media assets:
+This repository hosts both the original IROS 2026 implementation (**`v1/`**) and the accelerated real-time / 4K engine (**`v2/`**) side by side, sharing the bundled example dataset (`datasets/example/`) and media assets:
 
 | Version | Directory | Description | Guide & Benchmarks |
 |---|---|---|---|
-| **v1 (Original Paper)** | [`v1/`](v1/) | Original IROS 2026 PanoGS-SLAM implementation (`main` branch code with minimal CUDA 12/13 & Python compatibility fixes). | [`v1/README.md`](v1/README.md) |
+| **v1 (Original Paper)** | [`v1/`](v1/) | Original IROS 2026 PanoGS-SLAM implementation (with minimal CUDA 12/13 & Python compatibility fixes). | [`v1/README.md`](v1/README.md) |
 | **v2 (Real-Time / 4K)** | [`v2/`](v2/) | Accelerated panoramic CUDA-Graph tracking & fused multi-view mapping engine: **10–13× faster** at 960×480 (**11–57 FPS**, beating `v1` mean ATE) and **28–40 FPS real-time at 4K (4096×2048)** with zero manual flags. | [`v2/README.md`](v2/README.md) |
 
 ```text
