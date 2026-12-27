@@ -34,6 +34,51 @@ def project_max_log_aniso_inplace(scaling_raw: torch.Tensor, max_log_aniso: floa
             shrink = torch.where(over, max_log_aniso / spread.clamp_min(1e-8), torch.ones_like(spread))
             scaling_raw.copy_(umean + shrink * (scaling_raw - umean))
 
+
+def project_surfel_scale_inplace(
+    scaling_raw: torch.Tensor, max_log_elong: float, max_log_flat: float
+) -> None:
+    """Anti-needle surfel projection: caps s_max/s_mid <= exp(max_log_elong) and s_mid/s_min <= exp(max_log_flat)."""
+    if scaling_raw.numel() == 0 or (max_log_elong <= 0.0 and max_log_flat <= 0.0):
+        return
+    with torch.no_grad():
+        vals, idx = torch.sort(scaling_raw, dim=1) # [P, 3]: min, mid, max
+        v_min, v_mid, v_max = vals[:, 0].clone(), vals[:, 1].clone(), vals[:, 2].clone()
+        changed = False
+        if max_log_elong > 0.0:
+            over_e = (v_max - v_mid) > max_log_elong
+            if torch.any(over_e):
+                avg = 0.5 * (v_max + v_mid)
+                v_max = torch.where(over_e, avg + 0.5 * max_log_elong, v_max)
+                v_mid = torch.where(over_e, avg - 0.5 * max_log_elong, v_mid)
+                changed = True
+        if max_log_flat > 0.0:
+            over_f = (v_mid - v_min) > max_log_flat
+            if torch.any(over_f):
+                v_min = torch.where(over_f, v_mid - max_log_flat, v_min)
+                changed = True
+        if changed:
+            out = torch.stack([v_min, v_mid, v_max], dim=1)
+            scaling_raw.scatter_(1, idx, out)
+
+
+def _get_surfel_env():
+    enabled = os.environ.get("PANOGS_SURFEL_REG", "0") == "1"
+    elong = float(os.environ.get("PANOGS_MAX_ELONG", "2.2"))
+    flat = float(os.environ.get("PANOGS_MAX_FLAT", "6.0"))
+    return enabled, (math.log(elong) if elong > 1.0 else 0.0), (math.log(flat) if flat > 1.0 else 0.0)
+
+
+def _surfel_scale_loss(scaling: torch.Tensor, max_elong_pen: float = 1.35, min_flat_pen: float = 0.45, extent: float = 0.0):
+    s_sorted, _ = torch.sort(scaling, dim=1)
+    elong = torch.relu(s_sorted[:, 2] / (s_sorted[:, 1] + 1e-6) - max_elong_pen)
+    thick = torch.relu(s_sorted[:, 0] - min_flat_pen * s_sorted[:, 1])
+    loss = 0.05 * elong.mean() + 0.20 * thick.mean()
+    if extent > 0.0:
+        huge = torch.relu(s_sorted[:, 2] - 0.15 * extent)
+        loss = loss + 0.50 * huge.mean()
+    return loss
+
 from gaussian_splatting.gaussian_renderer import render
 from gaussian_splatting.utils.loss_utils import l1_loss, ssim
 from utils.logging_utils import Log
@@ -202,7 +247,7 @@ class BackEnd(mp.Process):
         if not img.is_cuda:
             img = img.cuda()
             viewpoint.original_image = img
-        if scale_div <= 1 or (img.shape[2] // scale_div) < 512:
+        if scale_div <= 1 or (img.shape[2] // scale_div) < 320:
             return img.contiguous()
         cache_attr = f"_map_img_div{scale_div}"
         cached = getattr(viewpoint, cache_attr, None)
@@ -353,7 +398,11 @@ class BackEnd(mp.Process):
                     self.gaussians.reset_opacity()
 
                 self.gaussians.optimizer.step()
-                project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
+                surfel_on, log_el, log_fl = _get_surfel_env()
+                if surfel_on:
+                    project_surfel_scale_inplace(self.gaussians._scaling.data, log_el, log_fl)
+                else:
+                    project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
 
         self.occ_aware_visibility[cur_frame_idx] = (n_touched > 0).long()
@@ -375,7 +424,7 @@ class BackEnd(mp.Process):
             return False
         return all(v.mask is None for v in self.viewpoints.values())
 
-    def map(self, current_window, prune=False, iters=1, frames_to_optimize=None):
+    def map(self, current_window, prune=False, iters=1, frames_to_optimize=None, prune_last=False, coarse_ratio=0.0):
         if len(current_window) == 0:
             return
 
@@ -394,6 +443,7 @@ class BackEnd(mp.Process):
             return self._map_fast_multiview(
                 current_window, viewpoint_stack, random_viewpoint_stack,
                 frames_to_optimize, prune=prune, iters=iters,
+                prune_last=prune_last, coarse_ratio=coarse_ratio,
             )
 
         for _ in range(iters):
@@ -470,8 +520,12 @@ class BackEnd(mp.Process):
                 radii_acm.append(radii)
             
             scaling = self.gaussians.get_scaling
-            isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
-            loss_mapping += 10 * isotropic_loss.mean()
+            surfel_on, _, _ = _get_surfel_env()
+            if surfel_on:
+                loss_mapping += _surfel_scale_loss(scaling)
+            else:
+                isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
+                loss_mapping += 10 * isotropic_loss.mean()
 
             loss_mapping.backward()
             gaussian_split = False
@@ -548,7 +602,7 @@ class BackEnd(mp.Process):
                         prune_mode = self.config["Training"]["prune_mode"]
                         prune_coviz = 2
                         if not self.initialized:
-                            prune_coviz = 0
+                            prune_coviz = int(os.environ.get("PANOGS_INIT_PRUNE_COVIZ", "1"))
                         
                         self.gaussians.n_obs.fill_(0)
                         for window_idx, visibility in self.occ_aware_visibility.items():
@@ -566,6 +620,22 @@ class BackEnd(mp.Process):
                             to_prune = torch.logical_and(
                                 self.gaussians.n_obs <= prune_coviz, mask
                             )
+                            if self.initialized and os.environ.get("PANOGS_LOCAL_OCC_PRUNE", "1") == "1":
+                                if (
+                                    len(sorted_window) >= 5
+                                    and sorted_window[4] > 0
+                                    and (sorted_window[0] - sorted_window[4]) <= 40
+                                ):
+                                    local_mask = (self.gaussians.unique_kfIDs >= sorted_window[4]) & (
+                                        self.gaussians.unique_kfIDs < sorted_window[2]
+                                    )
+                                    to_prune = to_prune | (local_mask & (self.gaussians.n_obs <= 1))
+                                if len(self.viewpoints) == self.window_size + 4:
+                                    start_kf_id = self.config["Dataset"].get("start_frame", 0)
+                                    to_prune = to_prune | (
+                                        (self.gaussians.unique_kfIDs == start_kf_id)
+                                        & (self.gaussians.n_obs == 0)
+                                    )
                         if to_prune is not None and self.monocular:
                             self.gaussians.prune_points(to_prune)
                             keep_mask = ~to_prune
@@ -627,7 +697,11 @@ class BackEnd(mp.Process):
                             g.mul_(clip_coef)
 
                 self.gaussians.optimizer.step()
-                project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
+                surfel_on, log_el, log_fl = _get_surfel_env()
+                if surfel_on:
+                    project_surfel_scale_inplace(self.gaussians._scaling.data, log_el, log_fl)
+                else:
+                    project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(self.iteration_count)
                 self.keyframe_optimizers.step()
@@ -647,9 +721,62 @@ class BackEnd(mp.Process):
 
         return gaussian_split
 
+    def _update_vis_and_prune(self, current_window, n_touched_win):
+        n_win = len(current_window)
+        self.occ_aware_visibility = {}
+        for idx in range(n_win):
+            kf_idx = current_window[idx]
+            self.occ_aware_visibility[kf_idx] = (n_touched_win[idx] > 0).long()
+        if len(current_window) == self.config["Training"]["window_size"]:
+            prune_mode = self.config["Training"]["prune_mode"]
+            prune_coviz = 2
+            if not self.initialized:
+                prune_coviz = int(os.environ.get("PANOGS_INIT_PRUNE_COVIZ", "1"))
+            self.gaussians.n_obs.fill_(0)
+            for window_idx, visibility in self.occ_aware_visibility.items():
+                self.gaussians.n_obs += visibility.to(device=self.gaussians.n_obs.device, dtype=torch.int32)
+            to_prune = None
+            if prune_mode == "odometry":
+                to_prune = self.gaussians.n_obs < 3
+            if prune_mode == "slam":
+                sorted_window = sorted(current_window, reverse=True)
+                mask = self.gaussians.unique_kfIDs >= sorted_window[2]
+                if not self.initialized:
+                    mask = self.gaussians.unique_kfIDs >= 0
+                to_prune = torch.logical_and(
+                    self.gaussians.n_obs <= prune_coviz, mask
+                )
+                if self.initialized and os.environ.get("PANOGS_LOCAL_OCC_PRUNE", "1") == "1":
+                    if (
+                        len(sorted_window) >= 5
+                        and sorted_window[4] > 0
+                        and (sorted_window[0] - sorted_window[4]) <= 40
+                    ):
+                        local_mask = (self.gaussians.unique_kfIDs >= sorted_window[4]) & (
+                            self.gaussians.unique_kfIDs < sorted_window[2]
+                        )
+                        to_prune = to_prune | (local_mask & (self.gaussians.n_obs <= 1))
+                    if len(self.viewpoints) == self.window_size + 4:
+                        start_kf_id = self.config["Dataset"].get("start_frame", 0)
+                        to_prune = to_prune | (
+                            (self.gaussians.unique_kfIDs == start_kf_id)
+                            & (self.gaussians.n_obs == 0)
+                        )
+            if to_prune is not None and self.monocular:
+                self.gaussians.prune_points(to_prune)
+                keep_mask = ~to_prune
+                for idx in range(n_win):
+                    current_idx = current_window[idx]
+                    self.occ_aware_visibility[current_idx] = (
+                        self.occ_aware_visibility[current_idx][keep_mask]
+                    )
+            if not self.initialized:
+                self.initialized = True
+                Log("Initialized SLAM")
+
     def _map_fast_multiview(
         self, current_window, viewpoint_stack, random_viewpoint_stack,
-        frames_to_optimize, prune=False, iters=1,
+        frames_to_optimize, prune=False, iters=1, prune_last=False, coarse_ratio=0.0,
     ):
         from odgs_gaussian_rasterization import _C
 
@@ -728,9 +855,17 @@ class BackEnd(mp.Process):
                 B = len(views)
                 n_rand = len(rand_views)
 
-                # Use full-res 4K for the last `polish_4k` iterations of multi-iter calls; optional fast div for steady prune visibility
+                # Use coarse 1/2-res for init phase, full-res for last `polish_4k` iters, optional div for steady prune
                 if prune and self.initialized and prune_div > 0:
                     use_div = prune_div
+                elif (
+                    not prune
+                    and not self.initialized
+                    and coarse_ratio > 0.0
+                    and iters > 1
+                    and it_idx < int(iters * coarse_ratio)
+                ):
+                    use_div = 2
                 elif not prune and polish_4k > 0 and iters > 1 and it_idx >= iters - polish_4k:
                     use_div = 1
                 else:
@@ -755,7 +890,10 @@ class BackEnd(mp.Process):
                 lrs, ms, vs, adam_step = self._get_gaussian_adam_buffers(advance_step=(not prune))
                 tile_seed = (self.iteration_count * 2654435761) & 0xFFFFFFFF
 
+                use_rand_bg = (not prune) and (os.environ.get("PANOGS_RANDOM_BG_MAP", "0") == "1")
+                bg_iter = torch.rand(3, dtype=torch.float32, device="cuda") if use_rand_bg else self.background
                 use_chunked = (not prune and self.initialized and view_chunk > 0 and view_chunk < B)
+                do_prune_vis = (not prune) and prune_last and (it_idx == iters - 1) and (not use_chunked)
                 if use_chunked:
                     _C.fast_mv_map_begin(
                         self.gaussians._xyz,
@@ -775,7 +913,7 @@ class BackEnd(mp.Process):
                             vs_idx,
                             gt_imgs[vs_idx : vs_idx + view_chunk],
                             lat_w,
-                            self.background,
+                            bg_iter,
                             exp_a, exp_b,
                             opt_pose_mask,
                             n_keep,
@@ -828,53 +966,20 @@ class BackEnd(mp.Process):
                         10.0,
                         gt_imgs,
                         lat_w,
-                        self.background,
+                        bg_iter,
                         Rs, Ts, exp_a, exp_b, kf_m, kf_v, kf_st,
                         opt_pose_mask, opt_exp_mask,
                         lr_trans, lr_rot, lr_exp,
                         n_keep,
                         not prune,
                         True,
-                        1.0 if prune else tile_prob,
+                        1.0 if (prune or do_prune_vis) else tile_prob,
                         tile_seed,
-                        prune,
+                        prune or do_prune_vis,
                     )
 
                 if prune:
-                    self.occ_aware_visibility = {}
-                    for idx in range(n_win):
-                        kf_idx = current_window[idx]
-                        self.occ_aware_visibility[kf_idx] = (n_touched_win[idx] > 0).long()
-                    if len(current_window) == self.config["Training"]["window_size"]:
-                        prune_mode = self.config["Training"]["prune_mode"]
-                        prune_coviz = 2
-                        if not self.initialized:
-                            prune_coviz = 0
-                        self.gaussians.n_obs.fill_(0)
-                        for window_idx, visibility in self.occ_aware_visibility.items():
-                            self.gaussians.n_obs += visibility.to(device=self.gaussians.n_obs.device, dtype=torch.int32)
-                        to_prune = None
-                        if prune_mode == "odometry":
-                            to_prune = self.gaussians.n_obs < 3
-                        if prune_mode == "slam":
-                            sorted_window = sorted(current_window, reverse=True)
-                            mask = self.gaussians.unique_kfIDs >= sorted_window[2]
-                            if not self.initialized:
-                                mask = self.gaussians.unique_kfIDs >= 0
-                            to_prune = torch.logical_and(
-                                self.gaussians.n_obs <= prune_coviz, mask
-                            )
-                        if to_prune is not None and self.monocular:
-                            self.gaussians.prune_points(to_prune)
-                            keep_mask = ~to_prune
-                            for idx in range(n_win):
-                                current_idx = current_window[idx]
-                                self.occ_aware_visibility[current_idx] = (
-                                    self.occ_aware_visibility[current_idx][keep_mask]
-                                )
-                        if not self.initialized:
-                            self.initialized = True
-                            Log("Initialized SLAM")
+                    self._update_vis_and_prune(current_window, n_touched_win)
                     return False
 
                 # Keep updated window state in persistent GPU tensors
@@ -895,10 +1000,13 @@ class BackEnd(mp.Process):
                 if update_gaussian:
                     custom_sz = os.environ.get("PANOGS_MAP_SIZE_TH")
                     eff_size_th = float(custom_sz) if custom_sz is not None else self.size_threshold
+                    custom_op = os.environ.get("PANOGS_MIN_OPACITY")
+                    eff_min_op = float(custom_op) if custom_op is not None else self.gaussian_th
+                    eff_extent = max(2.0, float(self.gaussian_extent))
                     self.gaussians.densify_and_prune(
                         self.opt_params.densify_grad_threshold,
-                        self.gaussian_th,
-                        self.gaussian_extent,
+                        eff_min_op,
+                        eff_extent,
                         eff_size_th,
                     )
                     gaussian_split = True
@@ -911,6 +1019,15 @@ class BackEnd(mp.Process):
                     gaussian_split = True
 
                 self.gaussians.update_learning_rate(self.iteration_count)
+
+                if (
+                    do_prune_vis
+                    and (not update_gaussian)
+                    and n_touched_win.numel() > 0
+                    and n_touched_win.shape[1] == self.gaussians._xyz.shape[0]
+                ):
+                    self._update_vis_and_prune(current_window, n_touched_win)
+                    self._last_prune_done = True
 
             # Write final updated window poses, exposures, and Adam states back ONCE after all iters!
             for i in range(n_keep):
@@ -931,7 +1048,154 @@ class BackEnd(mp.Process):
         """Detect that the main process died (e.g. SIGKILL) and we are orphaned."""
         return os.getppid() != 1
 
+    def _hole_seed_keyframes(self, max_new: int = 15000):
+        kf_list = list(self.viewpoints.values())
+        if not kf_list or self.gaussians._xyz.shape[0] == 0:
+            return 0
+        sample_kfs = kf_list[::2] if len(kf_list) > 20 else kf_list
+        ref_img = sample_kfs[0].original_image
+        H, W = int(ref_img.shape[1]), int(ref_img.shape[2])
+        lon_1d = ((torch.arange(W, device="cuda", dtype=torch.float32) + 0.5) / W * 2.0 - 1.0) * math.pi
+        lat_1d = (0.5 - (torch.arange(H, device="cuda", dtype=torch.float32) + 0.5) / H) * math.pi
+        lat_g, lon_g = torch.meshgrid(lat_1d, lon_1d, indexing="ij")
+        rays_hw3 = torch.stack(
+            [torch.cos(lat_g) * torch.sin(lon_g), -torch.sin(lat_g), torch.cos(lat_g) * torch.cos(lon_g)],
+            dim=-1,
+        )
+        new_xyz_l, new_rgb_l, new_sc_l = [], [], []
+        with torch.no_grad():
+            for cam in sample_kfs:
+                pkg = render(cam, self.gaussians, self.pipeline_params, self.background)
+                op_m = pkg["opacity"].squeeze(0)
+                dep_m = pkg["depth"].squeeze(0)
+                hole = op_m < 0.85
+                stride_mask = torch.zeros_like(hole)
+                stride_mask[2::4, 2::4] = True
+                ys, xs = torch.nonzero(hole & stride_mask, as_tuple=True)
+                if ys.numel() == 0:
+                    continue
+                valid_d = dep_m[op_m > 0.7]
+                med_d = float(valid_d.median().item()) if valid_d.numel() > 100 else 1.5
+                d_clean = torch.where(op_m > 0.5, dep_m / op_m.clamp_min(0.5), torch.zeros_like(dep_m))
+                d_pool = torch.nn.functional.avg_pool2d(d_clean[None, None], 17, stride=1, padding=8)[0, 0]
+                w_pool = torch.nn.functional.avg_pool2d((op_m > 0.5).float()[None, None], 17, stride=1, padding=8)[0, 0]
+                d_est = torch.where(w_pool > 0.05, d_pool / w_pool.clamp_min(0.05), torch.full_like(dep_m, med_d))
+                d_sel = d_est[ys, xs].clamp(0.3, 8.0)
+                p_cam = rays_hw3[ys, xs] * d_sel[:, None]
+                p_w = (p_cam - cam.T[None, :]) @ cam.R
+                gt_c = cam.original_image.cuda() if not cam.original_image.is_cuda else cam.original_image
+                rgb_sel = gt_c[:, ys, xs].permute(1, 0)
+                s0 = (d_sel * (2.0 * math.pi / W) * 4.0 * 0.7).clamp(0.008, 0.08)
+                new_xyz_l.append(p_w)
+                new_rgb_l.append(rgb_sel)
+                new_sc_l.append(s0)
+        if not new_xyz_l:
+            return 0
+        n_xyz = torch.cat(new_xyz_l, dim=0)
+        n_rgb = torch.cat(new_rgb_l, dim=0)
+        n_sc = torch.cat(new_sc_l, dim=0)
+        if n_xyz.shape[0] > max_new:
+            perm = torch.randperm(n_xyz.shape[0], device="cuda")[:max_new]
+            n_xyz, n_rgb, n_sc = n_xyz[perm], n_rgb[perm], n_sc[perm]
+        n_dc = ((n_rgb - 0.5) / 0.28209479177387814).unsqueeze(1)
+        n_rest = torch.zeros((n_xyz.shape[0], self.gaussians._features_rest.shape[1], 3), device="cuda")
+        n_op = torch.logit(torch.full((n_xyz.shape[0], 1), 0.7, device="cuda"))
+        n_lsc = torch.log(n_sc)[:, None].repeat(1, 3)
+        n_rot = torch.zeros((n_xyz.shape[0], 4), device="cuda")
+        n_rot[:, 0] = 1.0
+        n_kf = torch.zeros(n_xyz.shape[0], dtype=torch.int32, device="cuda")
+        n_obs = torch.ones(n_xyz.shape[0], dtype=torch.int32, device="cuda")
+        self.gaussians.densification_postfix(n_xyz, n_dc, n_rest, n_op, n_lsc, n_rot, n_kf, n_obs)
+        return int(n_xyz.shape[0])
+
     def color_refinement(self):
+        if os.environ.get("PANOGS_FAST_REFINE", "1") == "1" and len(self.viewpoints) > 0:
+            t_ref0 = time.perf_counter()
+            n_iters = int(os.environ.get("PANOGS_REFINE_ITERS", "1200"))
+            Log(f"Starting fast hole-seeded surfel refinement ({n_iters} iters)")
+
+            # Scene extent from optimized keyframe centers
+            kf_cams = list(self.viewpoints.values())
+            centers = torch.stack([-(v.R.detach().T @ v.T.detach()) for v in kf_cams], dim=0)
+            span = (centers.max(dim=0).values - centers.min(dim=0).values).norm().item()
+            extent = max(2.0, span * 1.5)
+            W_img = int(kf_cams[0].original_image.shape[2])
+            size_th = max(120, W_img // 8)
+
+            # Configure refinement LRs with gentle exponential decay for xyz (never reset via update_learning_rate!)
+            if not hasattr(self.gaussians, "spatial_lr_scale"):
+                self.gaussians.spatial_lr_scale = 1.0
+            xyz_lr_init, xyz_lr_final = 0.0003, 0.00003
+            xyz_group = None
+            for group in self.gaussians.optimizer.param_groups:
+                if group["name"] == "xyz":
+                    group["lr"] = xyz_lr_init
+                    xyz_group = group
+                elif group["name"] == "f_dc":
+                    group["lr"] = 0.003
+                elif group["name"] == "opacity":
+                    group["lr"] = 0.04
+                elif group["name"] == "scaling":
+                    group["lr"] = 0.004
+                elif group["name"] == "rotation":
+                    group["lr"] = 0.002
+
+            added = self._hole_seed_keyframes(max_new=int(os.environ.get("PANOGS_REFINE_MAX_SEED", "15000")))
+            Log(f"Hole-seeded +{added} Gaussians (P={self.gaussians._xyz.shape[0]})")
+
+            structural_similarity = ssim
+            try:
+                from fused_ssim import fused_ssim
+                def structural_similarity(prediction, target):
+                    return fused_ssim(prediction.unsqueeze(0), target.unsqueeze(0), padding="same")
+            except Exception:
+                pass
+
+            max_log_elong = math.log(2.5)
+            max_log_flat = math.log(8.0)
+            densify_steps = {int(n_iters * r) for r in (0.20, 0.42, 0.63)}
+            log_ratio = math.log(xyz_lr_final / xyz_lr_init)
+            for iteration in tqdm(range(1, n_iters + 1)):
+                if xyz_group is not None:
+                    t_lr = (iteration - 1) / max(1, n_iters - 1)
+                    xyz_group["lr"] = xyz_lr_init * math.exp(t_lr * log_ratio)
+                viewpoint_cam = kf_cams[random.randint(0, len(kf_cams) - 1)]
+                rand_bg = torch.rand(3, dtype=torch.float32, device="cuda")
+                render_pkg = render(
+                    viewpoint_cam, self.gaussians, self.pipeline_params, rand_bg
+                )
+                image = render_pkg["render"]
+                visibility_filter = render_pkg["visibility_filter"]
+                radii = render_pkg["radii"]
+                viewspace_pts = render_pkg["viewspace_points"]
+                op_map = render_pkg["opacity"]
+
+                gt_image = viewpoint_cam.original_image.cuda()
+                Ll1 = l1_loss(image, gt_image)
+                loss_rgb = (1.0 - self.opt_params.lambda_dssim) * Ll1 + self.opt_params.lambda_dssim * (
+                    1.0 - structural_similarity(image, gt_image)
+                )
+                loss_op = 0.10 * (1.0 - op_map).clamp_min(0.0).mean()
+                loss_geo = _surfel_scale_loss(
+                    self.gaussians.get_scaling, max_elong_pen=2.5, min_flat_pen=0.35, extent=extent
+                )
+                loss = loss_rgb + loss_op + loss_geo
+                loss.backward()
+                with torch.no_grad():
+                    self.gaussians.max_radii2D[visibility_filter] = torch.max(
+                        self.gaussians.max_radii2D[visibility_filter],
+                        radii[visibility_filter],
+                    )
+                    self.gaussians.add_densification_stats(viewspace_pts, visibility_filter)
+                    if iteration in densify_steps:
+                        self.gaussians.densify_and_prune(0.00018, 0.02, extent * 1.5, size_th)
+                    self.gaussians.optimizer.step()
+                    project_surfel_scale_inplace(self.gaussians._scaling.data, max_log_elong, max_log_flat)
+                    self.gaussians.optimizer.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            Log(f"Fast surfel refinement done in {time.perf_counter() - t_ref0:.2f}s (P={self.gaussians._xyz.shape[0]})")
+            return
+
         Log("Starting color refinement")
 
         iteration_total = self.config["Training"].get("color_refinement_iterations", 26000)
@@ -977,7 +1241,11 @@ class BackEnd(mp.Process):
                     radii[visibility_filter],
                 )
                 self.gaussians.optimizer.step()
-                project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
+                surfel_on, log_el, log_fl = _get_surfel_env()
+                if surfel_on:
+                    project_surfel_scale_inplace(self.gaussians._scaling.data, log_el, log_fl)
+                else:
+                    project_max_log_aniso_inplace(self.gaussians._scaling.data, _get_max_log_aniso())
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 self.gaussians.update_learning_rate(iteration)
         # Drop the transient render buffers of the last iteration before the
@@ -1027,35 +1295,40 @@ class BackEnd(mp.Process):
             if not self._parent_alive():
                 Log("Parent process is gone, backend shutting down to free VRAM")
                 break
+            data = None
             if self.backend_queue.empty():
-                if self.pause:
-                    time.sleep(0.005)
-                    continue
-                if len(self.current_window) == 0:
-                    time.sleep(0.002)
-                    continue
-
-                if self.single_thread:
-                    time.sleep(0.005)
-                    continue
-                # Frontend-priority idle scheduling (applies in BOTH init and steady state!)
-                if yield_for_fe:
-                    busy_evt = getattr(self, "frontend_busy_event", None)
-                    if busy_evt is not None and busy_evt.is_set():
-                        time.sleep(0.001)
+                if self.pause or len(self.current_window) == 0 or self.single_thread:
+                    try:
+                        data = self.backend_queue.get(timeout=0.005)
+                    except Exception:
                         continue
-                idle_limit = steady_idle_max if self.initialized else init_idle_max
-                if idle_limit >= 0 and self._idle_iters_since_kf >= idle_limit:
-                    time.sleep(0.002)
-                    continue
-                self.map(self.current_window)
-                self._idle_iters_since_kf += 1
-                push_every = min(10, idle_limit) if idle_limit > 0 else 10
-                if self.last_sent >= push_every:
-                    self.map(self.current_window, prune=True, iters=1)
-                    self.push_to_frontend()
-            else:
+                else:
+                    # Frontend-priority idle scheduling (applies in BOTH init and steady state!)
+                    if yield_for_fe:
+                        busy_evt = getattr(self, "frontend_busy_event", None)
+                        if busy_evt is not None and busy_evt.is_set():
+                            try:
+                                data = self.backend_queue.get(timeout=0.001)
+                            except Exception:
+                                continue
+                    if data is None:
+                        idle_limit = steady_idle_max if self.initialized else init_idle_max
+                        if idle_limit >= 0 and self._idle_iters_since_kf >= idle_limit:
+                            try:
+                                data = self.backend_queue.get(timeout=0.005)
+                            except Exception:
+                                continue
+                        else:
+                            self.map(self.current_window)
+                            self._idle_iters_since_kf += 1
+                            push_every = min(10, idle_limit) if idle_limit > 0 else 10
+                            if self.last_sent >= push_every:
+                                self.map(self.current_window, prune=True, iters=1)
+                                self.push_to_frontend()
+                            continue
+            if data is None:
                 data = self.backend_queue.get()
+            if data is not None:
                 if data[0] == "stop":
                     break
                 elif data[0] == "pause":
@@ -1162,8 +1435,26 @@ class BackEnd(mp.Process):
                             )
                         self.keyframe_optimizers = torch.optim.Adam(opt_params)
 
-                    self.map(self.current_window, iters=iter_per_kf, frames_to_optimize=frames_to_optimize)
-                    self.map(self.current_window, prune=True, frames_to_optimize=frames_to_optimize)
+                    fuse_prune = (
+                        os.environ.get("PANOGS_FUSE_PRUNE_VIS", "0") == "1"
+                        and self._can_use_fast_mv_mapping(self.current_window)
+                        and int(os.environ.get("PANOGS_MAP_VIEW_CHUNK", "2" if self.initialized else "0")) == 0
+                    )
+                    coarse_ratio = (
+                        float(os.environ.get("PANOGS_INIT_COARSE_RATIO", "0.0"))
+                        if not self.initialized
+                        else 0.0
+                    )
+                    self._last_prune_done = False
+                    self.map(
+                        self.current_window,
+                        iters=iter_per_kf,
+                        frames_to_optimize=frames_to_optimize,
+                        prune_last=fuse_prune,
+                        coarse_ratio=coarse_ratio,
+                    )
+                    if not self._last_prune_done:
+                        self.map(self.current_window, prune=True, frames_to_optimize=frames_to_optimize)
                     self._idle_iters_since_kf = 0
                     self.push_to_frontend("keyframe")
                 else:

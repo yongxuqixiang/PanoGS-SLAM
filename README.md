@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/c9a58b97-0ae1-4cf7-a70d-96b524f3628c
 
 ## News
 
-- **[2026.12]** 🚀 **PanoGS-SLAM v2** is released! Coexisting alongside `v1/` in this repository, `v2/` introduces a zero-sync panoramic CUDA-Graph tracking & fused multi-view mapping engine with bounded Gaussian anisotropy and online `Sim(3)` non-keyframe pose propagation, delivering **10–13× speedup** at 960×480 (**11–57 FPS**, lower mean ATE than `v1`) and **28–40 FPS real-time 4K (`4096×2048`)** panoramic SLAM. See [`v2/README.md`](v2/README.md) for details and benchmarks.
+- **[2026.12]** 🚀 **PanoGS-SLAM v2** is released! Coexisting alongside `v1/` in this repository, `v2/` introduces a zero-sync panoramic CUDA-Graph tracking & fused multi-view mapping engine, **pure-geometry panoramic two-view initialization (`GeoInit`, no BiFuse weights required by default)**, online anti-needle surfel regularization + ghost-shell pruning, optional 5 s hole-seeded refinement (`--refine`), and online `Sim(3)` non-keyframe pose propagation — delivering **19.4× total speedup** at 960×480 (**21–55 FPS**, mean **31.0 FPS**, **lower KF & Full ATE and higher PSNR/SSIM/LPIPS than `v1`**) and **28–40 FPS real-time 4K (`4096×2048`)** panoramic SLAM. See [`v2/README.md`](v2/README.md) for details and benchmarks.
 - **[2026]** 🎉 **PanoGS-SLAM** has been accepted to **IROS 2026**! The published proceedings paper is now available on [IEEE Xplore](https://doi.org/10.1109/IROS61738.2026.11777007) (`pp. 6705–6712`) and [arXiv](https://arxiv.org/abs/2609.17387).
 
 ## Repository Structure (`v1` & `v2`)
@@ -36,7 +36,7 @@ This repository hosts both the original IROS 2026 implementation (**`v1/`**) and
 | Version | Directory | Description | Guide & Benchmarks |
 |---|---|---|---|
 | **v1 (Original Paper)** | [`v1/`](v1/) | Original IROS 2026 PanoGS-SLAM implementation (with minimal CUDA 12/13 & Python compatibility fixes). | [`v1/README.md`](v1/README.md) |
-| **v2 (Real-Time / 4K)** | [`v2/`](v2/) | Accelerated panoramic CUDA-Graph tracking & fused multi-view mapping engine: **10–13× faster** at 960×480 (**11–57 FPS**, beating `v1` mean ATE) and **28–40 FPS real-time at 4K (4096×2048)** with zero manual flags. | [`v2/README.md`](v2/README.md) |
+| **v2 (Real-Time / 4K)** | [`v2/`](v2/) | Zero-dependency pure-geometry init (`GeoInit`), surfel reg + ghost-shell pruning, CUDA-Graph tracking & fused multi-view mapping: **19.4× faster** at 960×480 (**21–55 FPS**, beating `v1` on ATE & quality) and **28–40 FPS real-time at 4K (4096×2048)** with zero manual flags. | [`v2/README.md`](v2/README.md) |
 
 ```text
 PanoGS-SLAM/
@@ -44,12 +44,12 @@ PanoGS-SLAM/
 ├── v2/                 # Accelerated PanoGS-SLAM v2 (960p & 4K real-time)
 ├── datasets/example/   # Shared bundled example sequence (80 frames @ 960x480)
 ├── media/              # Shared demo & teaser media
-├── BiFuse_Pretrained.pkl  # (Download separately; automatically shared by v1/ and v2/)
+├── BiFuse_Pretrained.pkl  # (Required for v1/ only; optional for v2/ via PANOGS_DEPTH_MODE=bifuse_fp32)
 ├── Dependencies.md
 └── LICENSE
 ```
 
-> **Tip:** Both `v1/` and `v2/` automatically look for `datasets/...` and `BiFuse_Pretrained.pkl` in their own directory first and then in the repository root (`../`), so you only need to download `BiFuse_Pretrained.pkl` and benchmarks once into the repository root.
+> **Tip:** Both `v1/` and `v2/` automatically look for `datasets/...` and `BiFuse_Pretrained.pkl` in their own directory first and then in the repository root (`../`). `v2/` defaults to zero-dependency pure-geometry initialization (`GeoInit`) and runs out of the box without downloading `BiFuse_Pretrained.pkl`.
 
 ---
 
@@ -87,9 +87,10 @@ cd v2
 (cd submodules/odgs-gaussian-rasterization && python setup.py build_ext --inplace)
 (cd submodules/simple-knn && python setup.py build_ext --inplace)
 
-# Run on the bundled example or any SynPano scene (v2 engine auto-configures for 960p and 4K)
+# Run on the bundled example or any SynPano scene (no BiFuse weights required; auto-configures for 960p and 4K)
 python slam.py --config configs/pano/example.yaml
 python slam.py --config configs/pano/SynPano_livingroom.yaml --eval
+python slam.py --config configs/pano/SynPano_livingroom.yaml --refine   # optional ~5 s hole-seeded surfel refinement
 ```
 
 > Note: `--eval` enables [Weights & Biases](https://wandb.ai/) logging. If you do not have a wandb account, run with `WANDB_MODE=disabled` to skip it.

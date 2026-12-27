@@ -105,21 +105,56 @@ class NonKFPosePropagator:
         self.rel_steps = {}
         # Deferred GPU tensor snapshots to avoid per-frame D2H sync during tracking
         self._pending_steps = {}
+        # Pure-GPU relative transforms for zero-sync online trailing propagation
+        self._gpu_rel_steps = {}
 
     def reset(self):
         self.rel_steps.clear()
         self._pending_steps.clear()
+        self._gpu_rel_steps.clear()
 
     def record_step(self, prev_idx: int, prev_R, prev_T, cur_idx: int, cur_R, cur_T):
         if self.mode == "none":
             return
-        self._pending_steps[int(cur_idx)] = (
-            int(prev_idx),
-            prev_R.detach().clone(),
-            prev_T.detach().clone(),
-            cur_R.detach().clone(),
-            cur_T.detach().clone(),
-        )
+        pR = prev_R.detach().clone()
+        pT = prev_T.detach().clone()
+        cR = cur_R.detach().clone()
+        cT = cur_T.detach().clone()
+        self._pending_steps[int(cur_idx)] = (int(prev_idx), pR, pT, cR, cT)
+        with torch.no_grad():
+            R_wp = pR.T
+            C_p = -(R_wp @ pT)
+            R_wc = cR.T
+            C_c = -(R_wc @ cT)
+            R_rel = R_wp.T @ R_wc
+            t_rel = R_wp.T @ (C_c - C_p)
+            self._gpu_rel_steps[int(cur_idx)] = (int(prev_idx), R_rel.contiguous(), t_rel.contiguous())
+
+    def propagate_trailing_gpu(self, cameras: dict, kf_indices):
+        """Zero-sync pure-GPU online trailing SE(3) propagation from the latest keyframe."""
+        if self.mode == "none" or not kf_indices:
+            return
+        k_last = max(int(k) for k in kf_indices if int(k) in cameras)
+        trailing = sorted(int(fid) for fid in cameras.keys() if int(fid) > k_last)
+        if not trailing:
+            return
+        with torch.no_grad():
+            cam_k = cameras[k_last]
+            R_map = {k_last: cam_k.R.detach().T}
+            C_map = {k_last: -(cam_k.R.detach().T @ cam_k.T.detach())}
+            for fid in trailing:
+                step = self._gpu_rel_steps.get(fid)
+                if step is None or step[0] not in R_map:
+                    break
+                p_id, R_rel, t_rel = step
+                R_prev = R_map[p_id]
+                R_cur = R_prev @ R_rel
+                C_cur = C_map[p_id] + (R_prev @ t_rel)
+                R_map[fid] = R_cur
+                C_map[fid] = C_cur
+                R_cw = R_cur.T
+                T_cw = -(R_cw @ C_cur)
+                cameras[fid].update_RT(R_cw, T_cw)
 
     def _flush_pending(self):
         if not self._pending_steps:

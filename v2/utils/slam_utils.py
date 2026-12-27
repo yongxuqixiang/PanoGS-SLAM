@@ -154,10 +154,16 @@ def get_median_depth(depth, opacity=None, mask=None, return_std=False):
     if mask is not None:
         valid = torch.logical_and(valid, mask)
 
-    # Subsample for median/std on high-res (2K/4K) to avoid multi-million-element sort
+    # Subsample for median/std on high-res (960p/2K/4K) to avoid large-element sort overhead
     if depth_d.numel() > 500_000:
         d_sub = depth_d[..., ::4, ::4]
         v_sub = valid[..., ::4, ::4]
+        valid_depth = d_sub[v_sub]
+        if valid_depth.numel() == 0:
+            valid_depth = depth_d[valid]
+    elif depth_d.numel() > 100_000:
+        d_sub = depth_d[..., ::2, ::2]
+        v_sub = valid[..., ::2, ::2]
         valid_depth = d_sub[v_sub]
         if valid_depth.numel() == 0:
             valid_depth = depth_d[valid]

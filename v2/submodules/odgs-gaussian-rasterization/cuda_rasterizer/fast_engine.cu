@@ -1833,6 +1833,25 @@ static inline float getMaxLogAniso() {
     return (r > 1.0f) ? logf(r) : 0.0f;
 }
 
+static inline bool getSurfelRegEnabled() {
+    const char* s = std::getenv("PANOGS_SURFEL_REG");
+    return s && s[0] == '1';
+}
+
+static inline float getMaxLogElong() {
+    const char* s = std::getenv("PANOGS_MAX_ELONG");
+    if (!s || !s[0]) return logf(2.2f);
+    float r = std::strtof(s, nullptr);
+    return (r > 1.0f) ? logf(r) : 0.0f;
+}
+
+static inline float getMaxLogFlat() {
+    const char* s = std::getenv("PANOGS_MAX_FLAT");
+    if (!s || !s[0]) return logf(6.0f);
+    float r = std::strtof(s, nullptr);
+    return (r > 1.0f) ? logf(r) : 0.0f;
+}
+
 __device__ __forceinline__ void projectMaxLogAniso(float* sc, float max_log_aniso) {
     if (max_log_aniso <= 0.0f) return;
     const float u0 = sc[0], u1 = sc[1], u2 = sc[2];
@@ -1845,6 +1864,60 @@ __device__ __forceinline__ void projectMaxLogAniso(float* sc, float max_log_anis
         sc[0] = umean + shrink * (u0 - umean);
         sc[1] = umean + shrink * (u1 - umean);
         sc[2] = umean + shrink * (u2 - umean);
+    }
+}
+
+__device__ __forceinline__ void projectSurfelScale(float* sc, float max_log_elong, float max_log_flat) {
+    int i_min = 0, i_mid = 1, i_max = 2;
+    if (sc[i_min] > sc[i_mid]) { int t = i_min; i_min = i_mid; i_mid = t; }
+    if (sc[i_mid] > sc[i_max]) { int t = i_mid; i_mid = i_max; i_max = t; }
+    if (sc[i_min] > sc[i_mid]) { int t = i_min; i_min = i_mid; i_mid = t; }
+
+    // Cap in-plane elongation (s_max / s_mid) to prevent needles/streaks while preserving tangent area
+    if (max_log_elong > 0.0f && (sc[i_max] - sc[i_mid]) > max_log_elong) {
+        const float avg = 0.5f * (sc[i_max] + sc[i_mid]);
+        sc[i_max] = avg + 0.5f * max_log_elong;
+        sc[i_mid] = avg - 0.5f * max_log_elong;
+    }
+    // Bound flatness (s_mid / s_min) to avoid zero-thickness degeneracy while allowing sleek surfels
+    if (max_log_flat > 0.0f && (sc[i_mid] - sc[i_min]) > max_log_flat) {
+        sc[i_min] = sc[i_mid] - max_log_flat;
+    }
+}
+
+__device__ __forceinline__ void computeScaleRegGrad(
+    float sx, float sy, float sz, int P, float lambda_iso, bool surfel_mode, float* g_scale_act
+) {
+    g_scale_act[0] = 0.0f;
+    g_scale_act[1] = 0.0f;
+    g_scale_act[2] = 0.0f;
+    if (lambda_iso <= 0.0f) return;
+    if (!surfel_mode) {
+        const float smean = (sx + sy + sz) * (1.0f / 3.0f);
+        const float s0 = (sx > smean) ? 1.f : ((sx < smean) ? -1.f : 0.f);
+        const float s1 = (sy > smean) ? 1.f : ((sy < smean) ? -1.f : 0.f);
+        const float s2 = (sz > smean) ? 1.f : ((sz < smean) ? -1.f : 0.f);
+        const float sm = (s0 + s1 + s2) * (1.0f / 3.0f);
+        const float iso_fac = lambda_iso / float(3 * P);
+        g_scale_act[0] = iso_fac * (s0 - sm);
+        g_scale_act[1] = iso_fac * (s1 - sm);
+        g_scale_act[2] = iso_fac * (s2 - sm);
+        return;
+    }
+    // Anti-needle disk regularizer: penalize elongation (s_max > 1.35 * s_mid) and thick marbles (s_min > 0.45 * s_mid)
+    float s[3] = {sx, sy, sz};
+    int i_min = 0, i_mid = 1, i_max = 2;
+    if (s[i_min] > s[i_mid]) { int t = i_min; i_min = i_mid; i_mid = t; }
+    if (s[i_mid] > s[i_max]) { int t = i_mid; i_mid = i_max; i_max = t; }
+    if (s[i_min] > s[i_mid]) { int t = i_min; i_min = i_mid; i_mid = t; }
+
+    const float fac = lambda_iso / float(3 * P);
+    if (s[i_max] > 1.35f * s[i_mid]) {
+        g_scale_act[i_max] += fac;
+        g_scale_act[i_mid] -= 0.5f * fac;
+    }
+    if (s[i_min] > 0.45f * s[i_mid]) {
+        g_scale_act[i_min] += 0.5f * fac;
     }
 }
 
@@ -1879,7 +1952,10 @@ __global__ void fusedBatchedMapBackwardAndSparseAdamCUDA(
     int adam_step,
     float lr_xyz, float lr_dc, float lr_op, float lr_sc, float lr_rot,
     float lambda_iso,
-    float max_log_aniso = 0.0f
+    float max_log_aniso = 0.0f,
+    bool surfel_mode = false,
+    float max_log_elong = 0.0f,
+    float max_log_flat = 0.0f
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const bool valid = (idx < P);
@@ -2042,25 +2118,15 @@ __global__ void fusedBatchedMapBackwardAndSparseAdamCUDA(
     const float sz = __expf(scaling_raw[3 * idx + 2]);
 
     float g_scale_act[3] = {0, 0, 0};
-    if (lambda_iso > 0.0f) {
-        const float smean = (sx + sy + sz) * (1.0f / 3.0f);
-        const float s0 = (sx > smean) ? 1.f : ((sx < smean) ? -1.f : 0.f);
-        const float s1 = (sy > smean) ? 1.f : ((sy < smean) ? -1.f : 0.f);
-        const float s2 = (sz > smean) ? 1.f : ((sz < smean) ? -1.f : 0.f);
-        const float sm = (s0 + s1 + s2) * (1.0f / 3.0f);
-        const float iso_fac = lambda_iso / float(3 * P);
-        g_scale_act[0] = iso_fac * (s0 - sm);
-        g_scale_act[1] = iso_fac * (s1 - sm);
-        g_scale_act[2] = iso_fac * (s2 - sm);
-    }
+    computeScaleRegGrad(sx, sy, sz, P, lambda_iso, surfel_mode, g_scale_act);
 
     const float bc1 = 1.0f - powf(0.9f, float(adam_step));
     const float bc2 = 1.0f - powf(0.999f, float(adam_step));
     constexpr float adam_eps = 1e-15f;
 
-    // Sparse update for invisible Gaussians: only isotropic scale grad if lambda_iso > 0
+    // Sparse update for invisible Gaussians: only scale reg grad if nonzero
     if (!visible_any) {
-        if (lambda_iso > 0.0f) {
+        if (g_scale_act[0] != 0.0f || g_scale_act[1] != 0.0f || g_scale_act[2] != 0.0f) {
             adamUpdateScalar(scaling_raw[3*idx+0], m_sc[3*idx+0], v_sc[3*idx+0], g_scale_act[0] * sx, lr_sc, bc1, bc2, adam_eps);
             adamUpdateScalar(scaling_raw[3*idx+1], m_sc[3*idx+1], v_sc[3*idx+1], g_scale_act[1] * sy, lr_sc, bc1, bc2, adam_eps);
             adamUpdateScalar(scaling_raw[3*idx+2], m_sc[3*idx+2], v_sc[3*idx+2], g_scale_act[2] * sz, lr_sc, bc1, bc2, adam_eps);
@@ -2127,7 +2193,11 @@ __global__ void fusedBatchedMapBackwardAndSparseAdamCUDA(
     adamUpdateScalar(scaling_raw[3*idx+0], m_sc[3*idx+0], v_sc[3*idx+0], g_scale_act[0] * sx, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+1], m_sc[3*idx+1], v_sc[3*idx+1], g_scale_act[1] * sy, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+2], m_sc[3*idx+2], v_sc[3*idx+2], g_scale_act[2] * sz, lr_sc, bc1, bc2, adam_eps);
-    projectMaxLogAniso(&scaling_raw[3*idx], max_log_aniso);
+    if (surfel_mode) {
+        projectSurfelScale(&scaling_raw[3*idx], max_log_elong, max_log_flat);
+    } else {
+        projectMaxLogAniso(&scaling_raw[3*idx], max_log_aniso);
+    }
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         adamUpdateScalar(rotation_raw[4*idx+k], m_rot[4*idx+k], v_rot[4*idx+k], g_rot_raw[k], lr_rot, bc1, bc2, adam_eps);
@@ -2340,7 +2410,10 @@ __global__ void fusedMapFinalizeSparseAdamCUDA(
     int adam_step,
     float lr_xyz, float lr_dc, float lr_op, float lr_sc, float lr_rot,
     float lambda_iso,
-    float max_log_aniso = 0.0f
+    float max_log_aniso = 0.0f,
+    bool surfel_mode = false,
+    float max_log_elong = 0.0f,
+    float max_log_flat = 0.0f
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= P) return;
@@ -2358,24 +2431,14 @@ __global__ void fusedMapFinalizeSparseAdamCUDA(
     const float sz = __expf(scaling_raw[3 * idx + 2]);
 
     float g_scale_act[3] = {0, 0, 0};
-    if (lambda_iso > 0.0f) {
-        const float smean = (sx + sy + sz) * (1.0f / 3.0f);
-        const float s0 = (sx > smean) ? 1.f : ((sx < smean) ? -1.f : 0.f);
-        const float s1 = (sy > smean) ? 1.f : ((sy < smean) ? -1.f : 0.f);
-        const float s2 = (sz > smean) ? 1.f : ((sz < smean) ? -1.f : 0.f);
-        const float sm = (s0 + s1 + s2) * (1.0f / 3.0f);
-        const float iso_fac = lambda_iso / float(3 * P);
-        g_scale_act[0] = iso_fac * (s0 - sm);
-        g_scale_act[1] = iso_fac * (s1 - sm);
-        g_scale_act[2] = iso_fac * (s2 - sm);
-    }
+    computeScaleRegGrad(sx, sy, sz, P, lambda_iso, surfel_mode, g_scale_act);
 
     const float bc1 = 1.0f - powf(0.9f, float(adam_step));
     const float bc2 = 1.0f - powf(0.999f, float(adam_step));
     constexpr float adam_eps = 1e-15f;
 
     if (!visible_any) {
-        if (lambda_iso > 0.0f) {
+        if (g_scale_act[0] != 0.0f || g_scale_act[1] != 0.0f || g_scale_act[2] != 0.0f) {
             adamUpdateScalar(scaling_raw[3*idx+0], m_sc[3*idx+0], v_sc[3*idx+0], g_scale_act[0] * sx, lr_sc, bc1, bc2, adam_eps);
             adamUpdateScalar(scaling_raw[3*idx+1], m_sc[3*idx+1], v_sc[3*idx+1], g_scale_act[1] * sy, lr_sc, bc1, bc2, adam_eps);
             adamUpdateScalar(scaling_raw[3*idx+2], m_sc[3*idx+2], v_sc[3*idx+2], g_scale_act[2] * sz, lr_sc, bc1, bc2, adam_eps);
@@ -2442,7 +2505,11 @@ __global__ void fusedMapFinalizeSparseAdamCUDA(
     adamUpdateScalar(scaling_raw[3*idx+0], m_sc[3*idx+0], v_sc[3*idx+0], g_scale_act[0] * sx, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+1], m_sc[3*idx+1], v_sc[3*idx+1], g_scale_act[1] * sy, lr_sc, bc1, bc2, adam_eps);
     adamUpdateScalar(scaling_raw[3*idx+2], m_sc[3*idx+2], v_sc[3*idx+2], g_scale_act[2] * sz, lr_sc, bc1, bc2, adam_eps);
-    projectMaxLogAniso(&scaling_raw[3*idx], max_log_aniso);
+    if (surfel_mode) {
+        projectSurfelScale(&scaling_raw[3*idx], max_log_elong, max_log_flat);
+    } else {
+        projectMaxLogAniso(&scaling_raw[3*idx], max_log_aniso);
+    }
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         adamUpdateScalar(rotation_raw[4*idx+k], m_rot[4*idx+k], v_rot[4*idx+k], g_rot_raw[k], lr_rot, bc1, bc2, adam_eps);
@@ -3581,7 +3648,8 @@ std::tuple<torch::Tensor, torch::Tensor> FastMultiViewMappingStepCUDA(
         m_op.data_ptr<float>(), v_op.data_ptr<float>(),
         m_sc.data_ptr<float>(), v_sc.data_ptr<float>(),
         m_rot.data_ptr<float>(), v_rot.data_ptr<float>(),
-        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso, getMaxLogAniso());
+        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso, getMaxLogAniso(),
+        getSurfelRegEnabled(), getMaxLogElong(), getMaxLogFlat());
 
     // 8. Batched KF Pose+Exposure Adaptive Grad Clip + Adam + SE(3) Update!
     fusedBatchedKFAdamSE3CUDA<<<1, 32, 0, stream>>>(
@@ -3870,7 +3938,8 @@ torch::Tensor FastMVMapFinishCUDA(
         m_op.data_ptr<float>(), v_op.data_ptr<float>(),
         m_sc.data_ptr<float>(), v_sc.data_ptr<float>(),
         m_rot.data_ptr<float>(), v_rot.data_ptr<float>(),
-        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso, getMaxLogAniso());
+        adam_step, lr_xyz, lr_dc, lr_op, lr_sc, lr_rot, lambda_iso, getMaxLogAniso(),
+        getSurfelRegEnabled(), getMaxLogElong(), getMaxLogFlat());
 
     fusedBatchedKFAdamSE3CUDA<<<1, 32, 0, stream>>>(
         B, vp.d_loss_rows, vp.d_dL_dtau, vp.d_dL_dexp_rows,

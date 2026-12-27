@@ -171,7 +171,11 @@ class FrontEnd(mp.Process):
         # First frame to process (default 0)
         self.start_frame = self.config["Dataset"].get("start_frame", 0)
         
-        # Initialize the BiFuse depth estimator
+        # Initialize the BiFuse depth estimator only when explicitly enabled
+        depth_mode = os.environ.get("PANOGS_DEPTH_MODE", "geo_init").strip().lower()
+        if depth_mode in ("geo_init", "none", "random", "random_compat"):
+            self.use_depth_estimation = False
+            self.depth_estimator = None
         if self.use_depth_estimation:
             try:
                 if create_depth_estimator is not None:
@@ -542,15 +546,34 @@ class FrontEnd(mp.Process):
                         initial_depth = 2 * torch.ones(1, gt_img.shape[1], gt_img.shape[2])
                         initial_depth += torch.randn_like(initial_depth) * 0.3
                 else:
-                    # Improved random initialization for panoramic cameras
-                    sensor_type = self.config.get("Dataset", {}).get("sensor_type", "").lower()
-                    # if sensor_type == "panoramic":
-                    #     # smoother depth init for panoramic cameras
-                    #     initial_depth = self._create_panoramic_depth_init(gt_img)
-                    # else:
-                        # Original random initialization
-                    initial_depth = 2 * torch.ones(1, gt_img.shape[1], gt_img.shape[2])
-                    initial_depth += torch.randn_like(initial_depth) * 0.3
+                    geo_depth = None
+                    depth_mode = os.environ.get("PANOGS_DEPTH_MODE", "geo_init").strip().lower()
+                    if depth_mode == "geo_init" and init:
+                        try:
+                            from utils.pano_geo_init import try_geometric_depth_init
+                            geo_depth, geo_info = try_geometric_depth_init(
+                                self.dataset, cur_frame_idx, gt_img
+                            )
+                            if geo_depth is not None:
+                                initial_depth = geo_depth.unsqueeze(0)
+                                initial_depth = initial_depth * (
+                                    1.0 + torch.randn_like(initial_depth) * 0.03
+                                )
+                                Log(
+                                    f"GeoInit k+{geo_info['offset']}: m={geo_info['n_matches']} "
+                                    f"inl={geo_info['n_inliers']} tri={geo_info['n_tri']} "
+                                    f"rot={geo_info['rot_deg']:.1f}deg par={geo_info['med_parallax_deg']:.2f}deg "
+                                    f"({geo_info['total_ms']:.1f} ms: E={geo_info['e_ms']:.1f}, pp={geo_info['pp_ms']:.1f})"
+                                )
+                            else:
+                                Log(f"GeoInit fallback to sphere: {geo_info}")
+                        except Exception as e:
+                            Log(f"GeoInit failed ({e}), falling back to sphere")
+                    if geo_depth is None:
+                        initial_depth = 2.0 * torch.ones(
+                            1, gt_img.shape[1], gt_img.shape[2], device=gt_img.device, dtype=gt_img.dtype
+                        )
+                        initial_depth += torch.randn_like(initial_depth) * 0.3
                 
                 # Save depth-estimation visualization
                 if self.save_depth_visualization and (init or cur_frame_idx % 10 == 0):  # at init and every 10 frames
@@ -820,11 +843,11 @@ class FrontEnd(mp.Process):
                     else torch.empty(0, device=gt_img.device, dtype=torch.float32)
                 )
 
-                # Coarse-to-Fine 4K Panoramic Pyramid Tracking (bucketed Pcap CUDA Graphs!)
+                # Coarse-to-Fine Panoramic Pyramid Tracking (bucketed Pcap CUDA Graphs!)
                 use_pyramid = (
                     os.environ.get("PANOGS_PYRAMID_TRACK", "0") == "1"
-                    and W >= 2048
-                    and H >= 1024
+                    and W >= 640
+                    and H >= 320
                 )
                 with torch.no_grad():
                     if use_pyramid:
@@ -837,9 +860,9 @@ class FrontEnd(mp.Process):
                             sched_str = os.environ.get("PANOGS_PYRAMID_SCHEDULE", "24,8,4")
                         n0, n1, n2 = [int(x.strip()) for x in sched_str.split(",")]
                         # Pose-safety guard: whenever CV is enabled in steady state but unavailable
-                        # (e.g., first 2 frames after BA sync or outlier rejection), upgrade to full
-                        # wide-basin fallback schedule so a tight CV schedule (e.g. 6,4,2) never under-converges!
-                        if (n0 == 0 or (use_cv and self.initialized)) and not cv_used:
+                        # (e.g., first 2 frames or outlier rejection), upgrade to full wide-basin
+                        # fallback schedule so a tight CV schedule never under-converges!
+                        if self.initialized and (n0 == 0 or use_cv) and not cv_used:
                             fb_str = os.environ.get("PANOGS_PYRAMID_FALLBACK_SCHEDULE", "20,6,3")
                             n0, n1, n2 = [int(x.strip()) for x in fb_str.split(",")]
                         lr_str = os.environ.get("PANOGS_PYRAMID_LRS", "1.0,0.35,0.12")
@@ -1231,13 +1254,13 @@ class FrontEnd(mp.Process):
                 kf_T.record_stream(cur_s)
             self.cameras[kf_id].update_RT(kf_R, kf_T)
         if len(keyframes) > 0:
-            # Propagate BA keyframe pose corrections to bracketed & trailing non-keyframes
+            # Zero-sync GPU trailing propagation online; full float64 Sim(3) closure runs once at end of SLAM
             if self._nonkf_online:
-                self._nonkf_prop.propagate(
-                    self.cameras, self.kf_indices, updated_kfs=[kf_id for kf_id, _, _ in keyframes]
-                )
-            # Invalidate pre-BA tracking velocity history so BA pose corrections never leak as fake motion
-            self._vel_hist.clear()
+                self._nonkf_prop.propagate_trailing_gpu(self.cameras, self.kf_indices)
+            # Only clear tracking velocity history during initialization; steady-state _vel_hist
+            # stores immutable tracking-time poses (never BA-mutated), so CV stays warm!
+            if not self.initialized:
+                self._vel_hist.clear()
 
 
     def cleanup(self, cur_frame_idx):
@@ -1365,7 +1388,7 @@ class FrontEnd(mp.Process):
                     if busy_evt is not None:
                         busy_evt.clear()
                     try:
-                        data = self.frontend_queue.get(timeout=0.05)
+                        data = self.frontend_queue.get(timeout=0.005)
                     except Exception:
                         continue
                     if data[0] == "sync_backend":
@@ -1414,7 +1437,18 @@ class FrontEnd(mp.Process):
                             and (self.single_thread or len(self.current_window) < self.window_size)
                         )
                     )
-                    need_final_render = (not kf_ineligible) or self.use_gui or self.save_render_images or self.save_render_depth
+                    need_render_always = self.use_gui or self.save_render_images or self.save_render_depth
+                    fast_kf_defer = (
+                        self.initialized
+                        and (not kf_ineligible)
+                        and (not need_render_always)
+                        and os.environ.get("PANOGS_FAST_ENGINE") == "1"
+                        and self.monocular
+                        and self.gaussians.active_sh_degree == 0
+                        and getattr(self.gaussians, "_cached_cov3D", None) is not None
+                        and getattr(self, "median_depth", None) is not None
+                    )
+                    need_final_render = ((not kf_ineligible) and (not fast_kf_defer)) or need_render_always
 
                     # Tracking
                     self.profiler.start("tracking_total")
@@ -1443,31 +1477,112 @@ class FrontEnd(mp.Process):
                         cur_frame_idx += 1
                         continue
 
-                    # Profiling: keyframe decision
+                    # Profiling: keyframe decision (translation short-circuit skips final render when below min baseline!)
                     self.profiler.start("is_keyframe_check")
-                    curr_visibility = (render_pkg["n_touched"] > 0).long()
-                    create_kf = self.is_keyframe(
-                        cur_frame_idx,
-                        last_keyframe_idx,
-                        curr_visibility,
-                        self.occ_aware_visibility,
-                    )
-                    self.profiler.end()
-                    if len(self.current_window) < self.window_size:
-                        cur_b = curr_visibility.bool()
-                        last_b = self.occ_aware_visibility[last_keyframe_idx].bool()
-                        union = torch.logical_or(cur_b, last_b).sum()
-                        intersection = torch.logical_and(cur_b, last_b).sum()
-                        point_ratio = float((intersection.float() / union.float().clamp_min(1.0)).item())
-                        stall_frames = int(os.environ.get("PANOGS_INIT_KF_STALL_FRAMES", "0"))
-                        if stall_frames > 0 and (cur_frame_idx - last_keyframe_idx) >= stall_frames:
-                            create_kf = check_time and (
-                                create_kf or point_ratio < self.config["Training"]["kf_overlap"]
+                    if fast_kf_defer:
+                        last_kf_cam = self.cameras[last_keyframe_idx]
+                        c_curr = -(viewpoint.R.T @ viewpoint.T)
+                        c_last = -(last_kf_cam.R.T @ last_kf_cam.T)
+                        dist = torch.linalg.vector_norm(c_curr - c_last)
+                        kf_trans_th = float(self.config["Training"]["kf_translation"]) * self.median_depth
+                        kf_min_th = float(self.config["Training"]["kf_min_translation"]) * self.median_depth
+                        dc_flags = int(((dist > kf_min_th).long() | ((dist > kf_trans_th).long() << 1)).item())
+                        dist_check2 = bool(dc_flags & 1)
+                        dist_check = bool(dc_flags & 2)
+                        if not dist_check2:
+                            self.profiler.end()
+                            self.profiler.start("cleanup")
+                            self.cleanup(cur_frame_idx)
+                            self.profiler.end()
+                            cur_frame_idx += 1
+                            continue
+                        # Render ONCE at the converged pose to collect n_touched / depth / opacity
+                        from odgs_gaussian_rasterization import _C
+                        from utils.slam_utils import get_lat_weight
+                        gt_img_kf = viewpoint.original_image
+                        if gt_img_kf.device.type != "cuda":
+                            gt_img_kf = gt_img_kf.cuda()
+                            viewpoint.original_image = gt_img_kf
+                        _, H_kf, W_kf = gt_img_kf.shape
+                        lat_kf = get_lat_weight(H_kf, gt_img_kf.device, gt_img_kf.dtype).view(-1).contiguous()
+                        pm_kf = (
+                            viewpoint.mask.to(device=gt_img_kf.device, dtype=torch.float32).view(H_kf, W_kf).contiguous()
+                            if viewpoint.mask is not None
+                            else torch.empty(0, device=gt_img_kf.device, dtype=torch.float32)
+                        )
+                        with torch.no_grad():
+                            img_kf, dep_kf, op_kf, nt_kf, _ = _C.fast_tracking_loop(
+                                self.gaussians._xyz,
+                                self.gaussians._cached_cov3D,
+                                self.gaussians._cached_rgb,
+                                self.gaussians._cached_opacity,
+                                viewpoint.R,
+                                viewpoint.T,
+                                viewpoint.exposure_a.data,
+                                viewpoint.exposure_b.data,
+                                gt_img_kf,
+                                lat_kf,
+                                self.background,
+                                pm_kf,
+                                int(self._map_version),
+                                0.0,
+                                0.0,
+                                0.0,
+                                0,
+                                0.0,
+                                0,
+                                True,
                             )
+                            self.last_render_image = img_kf
+                            self.last_render_opacity = op_kf
+                            self.median_depth = get_median_depth(dep_kf, op_kf)
+                        render_pkg = {
+                            "render": img_kf,
+                            "depth": dep_kf,
+                            "opacity": op_kf,
+                            "n_touched": nt_kf,
+                        }
+                        curr_visibility = (nt_kf > 0).long()
+                        if dist_check:
+                            create_kf = True
                         else:
-                            create_kf = (
-                                check_time
-                                and point_ratio < self.config["Training"]["kf_overlap"] )
+                            cur_b = curr_visibility.bool()
+                            last_b = self.occ_aware_visibility[last_keyframe_idx].bool()
+                            union = torch.logical_or(cur_b, last_b).sum()
+                            intersection = torch.logical_and(cur_b, last_b).sum()
+                            point_ratio = float((intersection.float() / union.float().clamp_min(1.0)).item())
+                            create_kf = point_ratio < self.config["Training"]["kf_overlap"]
+                        self.profiler.end()
+                    else:
+                        curr_visibility = (render_pkg["n_touched"] > 0).long()
+                        if len(self.current_window) < self.window_size:
+                            # Single overlap + distance sync during initialization; honor dist_check immediately
+                            # and break monocular single-KF deadlocks deterministically at stall_frames.
+                            last_kf_cam = self.cameras[last_keyframe_idx]
+                            c_curr = -(viewpoint.R.T @ viewpoint.T)
+                            c_last = -(last_kf_cam.R.T @ last_kf_cam.T)
+                            dist = torch.linalg.vector_norm(c_curr - c_last)
+                            dist_check = dist > self.config["Training"]["kf_translation"] * self.median_depth
+                            cur_b = curr_visibility.bool()
+                            last_b = self.occ_aware_visibility[last_keyframe_idx].bool()
+                            union = torch.logical_or(cur_b, last_b).sum()
+                            intersection = torch.logical_and(cur_b, last_b).sum()
+                            point_ratio = float((intersection.float() / union.float().clamp_min(1.0)).item())
+                            stall_frames = int(os.environ.get("PANOGS_INIT_KF_STALL_FRAMES", "12"))
+                            if stall_frames > 0 and (cur_frame_idx - last_keyframe_idx) >= stall_frames:
+                                create_kf = True
+                            else:
+                                create_kf = check_time and (
+                                    bool(dist_check.item()) or point_ratio < self.config["Training"]["kf_overlap"]
+                                )
+                        else:
+                            create_kf = self.is_keyframe(
+                                cur_frame_idx,
+                                last_keyframe_idx,
+                                curr_visibility,
+                                self.occ_aware_visibility,
+                            )
+                        self.profiler.end()
 
                     if self.single_thread:
                         create_kf = check_time and create_kf

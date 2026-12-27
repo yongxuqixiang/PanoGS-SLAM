@@ -1220,7 +1220,10 @@ class GaussianModel:
 
         snap._xyz = self._xyz.detach().clone()
         snap._features_dc = self._features_dc.detach().clone()
-        snap._features_rest = self._features_rest.detach().clone()
+        if self.active_sh_degree == 0 and self._features_rest.numel() == 0:
+            snap._features_rest = self._features_rest.detach()
+        else:
+            snap._features_rest = self._features_rest.detach().clone()
         snap._scaling = self._scaling.detach().clone()
         snap._rotation = self._rotation.detach().clone()
         snap._opacity = self._opacity.detach().clone()

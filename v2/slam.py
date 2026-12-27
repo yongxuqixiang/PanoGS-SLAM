@@ -35,18 +35,27 @@ class SLAM:
         rt_mode = os.environ.get("PANOGS_4K_REALTIME", "").strip().lower()
 
         os.environ.setdefault("PANOGS_FAST_ENGINE", "1")
-        os.environ.setdefault("PANOGS_DEPTH_MODE", "bifuse_fp32")
+        os.environ.setdefault("PANOGS_DEPTH_MODE", "geo_init")
+        os.environ.setdefault("PANOGS_INIT_PRUNE_COVIZ", "1")
+        os.environ.setdefault("PANOGS_LOCAL_OCC_PRUNE", "1")
         os.environ.setdefault("PANOGS_BACKEND_YIELD_FE", "1")
         os.environ.setdefault("PANOGS_SKIP_MID_ATE", "1")
         os.environ.setdefault("PANOGS_INIT_IDLE_MAX", "0")
-        os.environ.setdefault("PANOGS_MAP_VIEW_CHUNK", "2")
         os.environ.setdefault("PANOGS_MAX_ANISO", "2.0")
+        os.environ.setdefault("PANOGS_SURFEL_REG", "1")
+        os.environ.setdefault("PANOGS_MAX_ELONG", "2.2")
+        os.environ.setdefault("PANOGS_MAX_FLAT", "6.0")
+        os.environ.setdefault("PANOGS_RANDOM_BG_MAP", "1")
+        os.environ.setdefault("PANOGS_MIN_OPACITY", "0.25")
+        os.environ.setdefault("PANOGS_MAP_SIZE_TH", str(max(64, width // 12)))
+        os.environ.setdefault("PANOGS_FAST_REFINE", "1")
         os.environ.setdefault("PANOGS_NONKF_PROP", "sim3_bridge")
         os.environ.setdefault("PANOGS_NONKF_ONLINE", "1")
-        os.environ.setdefault("PANOGS_INIT_KF_STALL_FRAMES", "15")
+        os.environ.setdefault("PANOGS_INIT_KF_STALL_FRAMES", "12")
 
         if width >= 2048:
             # High-res / 4K real-time engine: 3-level CUDA-Graph pyramid + CV prediction + half-res mapping
+            os.environ.setdefault("PANOGS_MAP_VIEW_CHUNK", "2")
             os.environ.setdefault("PANOGS_SCALING_LR_SCALE", "1.0")
             os.environ.setdefault("PANOGS_PYRAMID_TRACK", "1")
             os.environ.setdefault("PANOGS_PYRAMID_INIT_SCHEDULE", "45,10,4")
@@ -78,15 +87,27 @@ class SLAM:
                 os.environ.setdefault("PANOGS_PRUNE_SCALE_DIV", "0")
                 os.environ.setdefault("PANOGS_MAX_KF_LAG", "8")
         else:
-            # Standard resolution (e.g. 960x480): full-res tracking & mapping with config-proportional budget
-            steady_kf = max(10, min(40, mapping_itr_num // 4))
-            steady_idle = max(10, min(20, mapping_itr_num // 8))
-            os.environ.setdefault("PANOGS_PYRAMID_TRACK", "0")
+            # Standard resolution (e.g. 960x480): fast no-BiFuse 2-level CV-adaptive CUDA-Graph + full-res init + fused prune
+            os.environ.setdefault("PANOGS_MAP_VIEW_CHUNK", "0")
+            os.environ.setdefault("PANOGS_PYRAMID_TRACK", "1")
+            os.environ.setdefault("PANOGS_PYRAMID_INIT_SCHEDULE", "0,18,16")
+            os.environ.setdefault("PANOGS_PYRAMID_SCHEDULE", "0,10,12")
+            os.environ.setdefault("PANOGS_PYRAMID_FALLBACK_SCHEDULE", "0,18,14")
+            os.environ.setdefault("PANOGS_PYRAMID_LRS", "1.0,1.3,0.45")
+            os.environ.setdefault("PANOGS_CV_PREDICT", "1")
+            os.environ.setdefault("PANOGS_CV_IN_INIT", "1")
+            os.environ.setdefault("PANOGS_CV_DAMPING", "0.95")
             os.environ.setdefault("PANOGS_MAP_SCALE_DIV", "1")
             os.environ.setdefault("PANOGS_MAP_POSE_LR_SCALE", "0.5")
-            os.environ.setdefault("PANOGS_SCALING_LR_SCALE", "0.25")
-            os.environ.setdefault("PANOGS_STEADY_KF_ITERS", str(steady_kf))
-            os.environ.setdefault("PANOGS_BACKEND_IDLE_MAX", str(steady_idle))
+            os.environ.setdefault("PANOGS_SCALING_LR_SCALE", "0.50")
+            os.environ.setdefault("PANOGS_INIT_ITERS", "60")
+            os.environ.setdefault("PANOGS_INIT_KF_ITERS", "80")
+            os.environ.setdefault("PANOGS_INIT_BA_ITERS", "80")
+            os.environ.setdefault("PANOGS_INIT_COARSE_RATIO", "0.0")
+            os.environ.setdefault("PANOGS_STEADY_KF_ITERS", "25")
+            os.environ.setdefault("PANOGS_BACKEND_IDLE_MAX", "0")
+            os.environ.setdefault("PANOGS_MAX_KF_LAG", "6")
+            os.environ.setdefault("PANOGS_FUSE_PRUNE_VIS", "1")
 
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
@@ -295,6 +316,22 @@ class SLAM:
             )
             wandb.log({"Metrics": metrics_table})
             save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
+        elif os.environ.get("PANOGS_POST_REFINE") == "1":
+            while not frontend_queue.empty():
+                frontend_queue.get()
+            backend_queue.put(["color_refinement"])
+            while True:
+                if frontend_queue.empty():
+                    time.sleep(0.01)
+                    continue
+                data = frontend_queue.get()
+                if data[0] == "sync_backend" and frontend_queue.empty():
+                    if len(data) >= 5 and data[4] is not None:
+                        torch.cuda.current_stream().wait_event(data[4])
+                    self.gaussians = data[1]
+                    break
+            if self.save_dir:
+                save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
 
         self.shutdown_workers()
 
@@ -385,10 +422,13 @@ if __name__ == "__main__":
     parser = ArgumentParser(description="Training script parameters")
     parser.add_argument("--config", type=str)
     parser.add_argument("--eval", action="store_true")
+    parser.add_argument("--refine", action="store_true", help="Run fast post-SLAM hole-seeded surfel refinement")
 
     args = parser.parse_args(sys.argv[1:])
 
     assert args.config is not None, "--config is required"
+    if args.refine:
+        os.environ["PANOGS_POST_REFINE"] = "1"
 
     def _handle_termination(signum, _frame):
         # Turn SIGTERM into a normal exception so that the try/finally path in
