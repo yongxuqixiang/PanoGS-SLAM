@@ -733,6 +733,7 @@ renderBackwardWarpReduce16x8CUDA(
     const float* __restrict__ final_Ts,
     const uint32_t* __restrict__ n_contrib,
     const float* __restrict__ dL_dpixs,
+    const float* __restrict__ dL_dout_opacity,
     float3* __restrict__ dL_dmean2D,
     float4* __restrict__ dL_dconic2D,
     float* __restrict__ dL_dopacity,
@@ -781,14 +782,19 @@ renderBackwardWarpReduce16x8CUDA(
     float last_alpha = 0.0f;
     float last_r = 0.0f, last_g = 0.0f, last_b = 0.0f;
 
-    float dL_r = 0.0f, dL_g = 0.0f, dL_b = 0.0f;
+    float dL_r = 0.0f, dL_g = 0.0f, dL_b = 0.0f, dL_op = 0.0f;
     if (inside) {
         const size_t rgb_base = size_t(v) * 3 * stride + local_pix;
         dL_r = dL_dpixs[rgb_base];
         dL_g = dL_dpixs[rgb_base + stride];
         dL_b = dL_dpixs[rgb_base + 2 * stride];
+        if (dL_dout_opacity) {
+            dL_op = dL_dout_opacity[global_pix];
+        }
     }
-    const float bg_dot = bg_color[0] * dL_r + bg_color[1] * dL_g + bg_color[2] * dL_b;
+    // out_opacity = 1 - T_final, so d(out_opacity)/d(alpha_j) = +T_final / (1 - alpha_j),
+    // which folds directly into (-T_final / oma) * bg_dot by subtracting dL_op.
+    const float bg_dot = bg_color[0] * dL_r + bg_color[1] * dL_g + bg_color[2] * dL_b - dL_op;
     const float ddelx_dx = 0.5f * float(W);
     const float ddely_dy = 0.5f * float(H);
     const uint32_t view_splat_base = v * uint32_t(P);
@@ -3351,7 +3357,8 @@ FastRasterizeBackwardCUDA(
     const torch::Tensor& radii, const torch::Tensor& colors_precomp,
     const torch::Tensor& scales, const torch::Tensor& rotations, const float scale_modifier,
     const torch::Tensor& cov3D_precomp, const torch::Tensor& viewmatrix,
-    const torch::Tensor& dL_dout_color, const torch::Tensor& sh, const int degree,
+    const torch::Tensor& dL_dout_color, const torch::Tensor& dL_dout_opacity,
+    const torch::Tensor& sh, const int degree,
     const torch::Tensor& campos, const bool pose_only
 ) {
     const c10::cuda::CUDAGuard device_guard(means3D.device());
@@ -3383,22 +3390,30 @@ FastRasterizeBackwardCUDA(
         return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations, torch::zeros({6}, fopts));
     }
 
-    const float* feat_ptr = has_colors ? colors_precomp.contiguous().data_ptr<float>() : st.rgb;
-    const float* cov_ptr = has_cov3d ? cov3D_precomp.contiguous().data_ptr<float>() : st.cov3D;
+    torch::Tensor colors_c = has_colors ? colors_precomp.to(torch::kFloat32).contiguous() : torch::Tensor();
+    torch::Tensor cov_c = has_cov3d ? cov3D_precomp.to(torch::kFloat32).contiguous() : torch::Tensor();
+    torch::Tensor bg_c = background.to(torch::kFloat32).contiguous();
+    const float* feat_ptr = has_colors ? colors_c.data_ptr<float>() : st.rgb;
+    const float* cov_ptr = has_cov3d ? cov_c.data_ptr<float>() : st.cov3D;
+    torch::Tensor dL_color_c = dL_dout_color.to(torch::kFloat32).contiguous();
+    torch::Tensor dL_op_c = (dL_dout_opacity.defined() && dL_dout_opacity.numel() == int64_t(H) * int64_t(W))
+        ? dL_dout_opacity.to(torch::kFloat32).contiguous()
+        : torch::Tensor();
+    const float* dL_op_ptr = dL_op_c.defined() ? dL_op_c.data_ptr<float>() : nullptr;
 
     if (pose_only) {
         renderBackwardWarpReduce16x8CUDA<true, false><<<tile_grid, block, 0, stream>>>(
-            P, st.ranges, st.keys_sorted, W, H, background.contiguous().data_ptr<float>(),
+            P, st.ranges, st.keys_sorted, W, H, bg_c.data_ptr<float>(),
             st.means2D, st.conic_opacity, feat_ptr, st.accum_alpha, st.n_contrib,
-            dL_dout_color.contiguous().data_ptr<float>(),
+            dL_color_c.data_ptr<float>(), dL_op_ptr,
             reinterpret_cast<float3*>(dL_dmeans2D.data_ptr<float>()),
             reinterpret_cast<float4*>(dL_dconic.data_ptr<float>()),
             nullptr, nullptr, 0u, 0xffffffffu);
     } else {
         renderBackwardWarpReduce16x8CUDA<false, false><<<tile_grid, block, 0, stream>>>(
-            P, st.ranges, st.keys_sorted, W, H, background.contiguous().data_ptr<float>(),
+            P, st.ranges, st.keys_sorted, W, H, bg_c.data_ptr<float>(),
             st.means2D, st.conic_opacity, feat_ptr, st.accum_alpha, st.n_contrib,
-            dL_dout_color.contiguous().data_ptr<float>(),
+            dL_color_c.data_ptr<float>(), dL_op_ptr,
             reinterpret_cast<float3*>(dL_dmeans2D.data_ptr<float>()),
             reinterpret_cast<float4*>(dL_dconic.data_ptr<float>()),
             dL_dopacity.data_ptr<float>(), dL_dcolors.data_ptr<float>(), 0u, 0xffffffffu);

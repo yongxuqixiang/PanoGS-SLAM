@@ -516,7 +516,7 @@ def compute_metrics(
     Compute evaluation metrics.
     pred, gt: [C, H, W], values in [0, 1]
     use_height_mask: mask out the top/bottom quarters (non-viewport mode only)
-    use_viewport_psnr: compute PSNR on multi-view pinhole projections
+    use_viewport_psnr: compute PSNR, SSIM, and LPIPS on multi-view pinhole projections
     pinhole_params: pinhole camera params (required when use_viewport_psnr=True)
     num_viewports: number of sampled viewports
     mask: [H, W] bool tensor, True=keep, False=exclude (overrides use_height_mask)
@@ -526,36 +526,56 @@ def compute_metrics(
     gt_batch = gt.unsqueeze(0)
     
     if use_viewport_psnr:
-        # Option C: viewport-based PSNR
-        # Project the panorama onto several pinhole viewports and average the PSNR
+        # Project the panorama onto evenly spaced pinhole viewports and compute
+        # PSNR, SSIM, and LPIPS on the viewports (matching online eval_panoramic_rendering).
         if pinhole_params is None:
             raise ValueError("pinhole_params is required when use_viewport_psnr=True")
-        
-        # Sample viewports for pred and gt
+
         pred_viewports = sample_multiple_viewports(pred, pinhole_params, num_viewports)
         gt_viewports = sample_multiple_viewports(gt, pinhole_params, num_viewports)
-        
-        # PSNR per viewport
-        psnr_values = []
-        for pred_vp, gt_vp in zip(pred_viewports, gt_viewports):
-            pred_vp_batch = pred_vp.unsqueeze(0)
-            gt_vp_batch = gt_vp.unsqueeze(0)
-            psnr_vp = psnr(pred_vp_batch, gt_vp_batch, data_range=1.0).item()
+        mask_viewports = (
+            sample_multiple_viewports(mask.float().unsqueeze(0), pinhole_params, num_viewports)
+            if mask is not None
+            else None
+        )
+
+        psnr_values, ssim_values, lpips_values = [], [], []
+        for i, (pred_vp, gt_vp) in enumerate(zip(pred_viewports, gt_viewports)):
+            pred_vp = pred_vp.clamp(0.0, 1.0)
+            gt_vp = gt_vp.clamp(0.0, 1.0)
+            if mask_viewports is not None:
+                vp_mask = mask_viewports[i].squeeze(0) > 0.5
+                if not vp_mask.any():
+                    continue
+                vp_mask_3 = vp_mask.unsqueeze(0).expand_as(pred_vp)
+                mse = torch.mean((pred_vp[vp_mask_3] - gt_vp[vp_mask_3]) ** 2)
+                psnr_vp = float("inf") if mse == 0 else (-10.0 * torch.log10(mse)).item()
+                pred_vp_eval = pred_vp * vp_mask_3.float()
+                gt_vp_eval = gt_vp * vp_mask_3.float()
+            else:
+                pred_vp_eval, gt_vp_eval = pred_vp, gt_vp
+                psnr_vp = psnr(pred_vp_eval.unsqueeze(0), gt_vp_eval.unsqueeze(0), data_range=1.0).item()
+
+            ssim_vp = ssim(pred_vp_eval.unsqueeze(0), gt_vp_eval.unsqueeze(0), data_range=1.0).item()
+            lpips_vp = lpips_model(pred_vp_eval.unsqueeze(0), gt_vp_eval.unsqueeze(0)).item()
             psnr_values.append(psnr_vp)
-        
-        # Average PSNR
-        psnr_val = np.mean(psnr_values)
-        
-        # SSIM and LPIPS are still computed on the full panorama
-        ssim_val = ssim(pred_batch, gt_batch, data_range=1.0).item()
-        lpips_val = lpips_model(pred_batch, gt_batch).item()
-        
-        # Return the extra viewport PSNR info
+            ssim_values.append(ssim_vp)
+            lpips_values.append(lpips_vp)
+
+        if not psnr_values:
+            raise ValueError("mask excluded all pixels across every sampled viewport")
+
+        psnr_val = float(np.mean(psnr_values))
+        ssim_val = float(np.mean(ssim_values))
+        lpips_val = float(np.mean(lpips_values))
+
         metrics = {
             "psnr": psnr_val,
             "ssim": ssim_val,
             "lpips": lpips_val,
             "viewport_psnr_values": psnr_values,
+            "viewport_ssim_values": ssim_values,
+            "viewport_lpips_values": lpips_values,
             "num_viewports": num_viewports
         }
         
@@ -750,16 +770,19 @@ def save_comparison_image(
     
     # Add metric info
     if use_viewport_psnr:
-        psnr_note = f" (avg of {metrics.get('num_viewports', 3)} viewports)"
+        metrics_text = (
+            f"Viewport ({metrics.get('num_viewports', 3)}x) | "
+            f"PSNR: {metrics['psnr']:.2f} dB | SSIM: {metrics['ssim']:.4f} | LPIPS: {metrics['lpips']:.4f}"
+        )
     elif mask_np is not None:
         valid_ratio = mask_np.sum() / mask_np.size
         psnr_note = f" (custom mask, {valid_ratio*100:.1f}% valid)"
+        metrics_text = f"PSNR: {metrics['psnr']:.2f} dB{psnr_note} | SSIM: {metrics['ssim']:.4f} | LPIPS: {metrics['lpips']:.4f}"
     elif use_height_mask:
         psnr_note = " (masked region)"
+        metrics_text = f"PSNR: {metrics['psnr']:.2f} dB{psnr_note} | SSIM: {metrics['ssim']:.4f} | LPIPS: {metrics['lpips']:.4f}"
     else:
-        psnr_note = ""
-    
-    metrics_text = f"PSNR: {metrics['psnr']:.2f} dB{psnr_note} | SSIM: {metrics['ssim']:.4f} | LPIPS: {metrics['lpips']:.4f}"
+        metrics_text = f"PSNR: {metrics['psnr']:.2f} dB | SSIM: {metrics['ssim']:.4f} | LPIPS: {metrics['lpips']:.4f}"
     cv2.putText(comparison, metrics_text, (10, h * 2 - 10), font, 0.6, (0, 255, 255), 2)
     
     cv2.imwrite(save_path, comparison)
@@ -795,9 +818,9 @@ def main():
     parser.add_argument("--use_height_mask", action="store_true",
                         help="exclude the top/bottom quarters (poles)")
     parser.add_argument("--use_viewport_psnr", action="store_true",
-                        help="viewport-based PSNR on pinhole projections")
+                        help="compute PSNR/SSIM/LPIPS on multi-view pinhole projections")
     parser.add_argument("--num_viewports", type=int, default=3,
-                        help="number of viewports (for viewport PSNR)")
+                        help="number of viewports (when --use_viewport_psnr is enabled)")
     parser.add_argument("--viewport_fov_h", type=float, default=120.0,
                         help="viewport horizontal FOV (deg)")
     parser.add_argument("--viewport_fov_v", type=float, default=60.0,
@@ -878,7 +901,7 @@ def main():
     print(f"  mask: {args.mask_file if args.mask_file else 'none (full image)'}")
     print(f"  interval: every {args.interval} frames")
     print(f"  background: {args.bg_color}")
-    print(f"  PSNR method: {'viewport-based pinhole projection' if args.use_viewport_psnr else 'direct panorama'}")
+    print(f"  Evaluation method: {'viewport-based pinhole projection (PSNR/SSIM/LPIPS)' if args.use_viewport_psnr else 'direct panorama'}")
     if not args.use_viewport_psnr and not args.mask_file:
         print(f"  height mask: {'yes (top/bottom quarters)' if args.use_height_mask else 'no'}")
     print(f"  save rendered: {'yes' if args.save_images else 'no'}")
@@ -1014,11 +1037,12 @@ def main():
             failed_frames.append(idx)
             continue
         
-        # With a mask, set excluded regions to the background color
+        # With a mask, set excluded regions identically in both pred and gt
         if mask_tensor is not None:
             mask_expanded = mask_tensor.unsqueeze(0).expand_as(pred_image)
-            # Set excluded regions (mask=False) to the background color
-            pred_image = torch.where(mask_expanded, pred_image, bg_color.view(3, 1, 1))
+            bg_fill = bg_color.view(3, 1, 1)
+            pred_image = torch.where(mask_expanded, pred_image, bg_fill)
+            gt_image = torch.where(mask_expanded, gt_image, bg_fill)
         
         # Compute metrics
         try:
@@ -1046,9 +1070,11 @@ def main():
             "lpips": metrics["lpips"]
         }
         
-        # With viewport PSNR, store the per-viewport values
+        # With viewport evaluation, store the per-viewport values
         if args.use_viewport_psnr and "viewport_psnr_values" in metrics:
             result["viewport_psnr_values"] = metrics["viewport_psnr_values"]
+            result["viewport_ssim_values"] = metrics["viewport_ssim_values"]
+            result["viewport_lpips_values"] = metrics["viewport_lpips_values"]
             result["num_viewports"] = metrics["num_viewports"]
         
         results.append(result)
@@ -1111,6 +1137,7 @@ def main():
             "camera_params": camera_params,
             "mask_file": args.mask_file,
             "use_custom_mask": args.mask_file is not None,
+            "eval_method": "viewport_based" if args.use_viewport_psnr else "direct",
             "psnr_method": "viewport_based" if args.use_viewport_psnr else "direct",
             "use_viewport_psnr": args.use_viewport_psnr,
             "use_height_mask": args.use_height_mask if (not args.use_viewport_psnr and args.mask_file is None) else False,

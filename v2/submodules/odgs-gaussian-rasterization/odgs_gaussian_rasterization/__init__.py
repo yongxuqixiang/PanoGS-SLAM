@@ -72,6 +72,20 @@ class _FastRasterizeGaussians(torch.autograd.Function):
             and raster_settings.sh_degree == 0
             and not any(ctx.needs_input_grad[:8])
         )
+        grad_color_t = (
+            grad_out_color
+            if grad_out_color is not None
+            else torch.zeros(
+                (3, raster_settings.image_height, raster_settings.image_width),
+                device=means3D.device,
+                dtype=torch.float32,
+            )
+        )
+        grad_opacity_t = (
+            grad_out_opacity
+            if grad_out_opacity is not None
+            else torch.empty(0, device=means3D.device, dtype=torch.float32)
+        )
         grad_means2D, grad_colors_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations, grad_tau = _C.fast_rasterize_backward(
             ctx.sid,
             raster_settings.bg,
@@ -83,7 +97,8 @@ class _FastRasterizeGaussians(torch.autograd.Function):
             raster_settings.scale_modifier,
             cov3Ds_precomp,
             raster_settings.viewmatrix,
-            grad_out_color,
+            grad_color_t,
+            grad_opacity_t,
             sh,
             raster_settings.sh_degree,
             raster_settings.campos,

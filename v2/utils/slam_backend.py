@@ -1156,6 +1156,7 @@ class BackEnd(mp.Process):
 
             max_log_elong = math.log(2.5)
             max_log_flat = math.log(8.0)
+            op_weight = float(os.environ.get("PANOGS_REFINE_OP_WEIGHT", "0.02"))
             densify_steps = {int(n_iters * r) for r in (0.20, 0.42, 0.63)}
             log_ratio = math.log(xyz_lr_final / xyz_lr_init)
             for iteration in tqdm(range(1, n_iters + 1)):
@@ -1174,11 +1175,23 @@ class BackEnd(mp.Process):
                 op_map = render_pkg["opacity"]
 
                 gt_image = viewpoint_cam.original_image.cuda()
-                Ll1 = l1_loss(image, gt_image)
-                loss_rgb = (1.0 - self.opt_params.lambda_dssim) * Ll1 + self.opt_params.lambda_dssim * (
-                    1.0 - structural_similarity(image, gt_image)
-                )
-                loss_op = 0.10 * (1.0 - op_map).clamp_min(0.0).mean()
+                if viewpoint_cam.mask is not None:
+                    valid_mask = viewpoint_cam.mask.to(image.device) > 0.5
+                    image_eval = torch.where(valid_mask.unsqueeze(0).expand_as(image), image, gt_image)
+                    Ll1 = l1_loss(image_eval, gt_image)
+                    loss_rgb = (1.0 - self.opt_params.lambda_dssim) * Ll1 + self.opt_params.lambda_dssim * (
+                        1.0 - structural_similarity(image_eval, gt_image)
+                    )
+                    if op_weight > 0.0 and valid_mask.any():
+                        loss_op = op_weight * (1.0 - op_map.squeeze(0)[valid_mask]).clamp_min(0.0).mean()
+                    else:
+                        loss_op = image.new_zeros(())
+                else:
+                    Ll1 = l1_loss(image, gt_image)
+                    loss_rgb = (1.0 - self.opt_params.lambda_dssim) * Ll1 + self.opt_params.lambda_dssim * (
+                        1.0 - structural_similarity(image, gt_image)
+                    )
+                    loss_op = op_weight * (1.0 - op_map).clamp_min(0.0).mean() if op_weight > 0.0 else image.new_zeros(())
                 loss_geo = _surfel_scale_loss(
                     self.gaussians.get_scaling, max_elong_pen=2.5, min_flat_pen=0.35, extent=extent
                 )

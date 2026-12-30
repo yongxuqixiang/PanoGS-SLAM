@@ -6,14 +6,19 @@ All rights reserved.
 This software and its source code are licensed for academic, non-commercial
 research and educational purposes only.
 
-1. Grant of rights. Subject to the terms below, you may use, copy, modify,
-   and distribute this software solely for academic, non-commercial research
-   and educational purposes, and you may not use this software for any
-   commercial purpose without prior written permission from the authors.
+1. Grant of rights. For original code authored by the PanoGS-SLAM authors,
+   subject to the terms below, you may use, copy, modify, and distribute this
+   software solely for academic, non-commercial research and educational
+   purposes, and you may not use this software for any commercial purpose
+   without prior written permission from the authors.
 
-2. Third-party components. This repository builds upon and redistributes
-   several third-party components (present under `v1/` and `v2/`), each
-   governed by its own license:
+2. Third-party components. This repository builds upon and includes code
+   derived from several third-party components (present under `v1/` and
+   `v2/`), each governed by its own upstream license:
+   - Base SLAM framework (`v1/slam.py`, `v1/utils/`, `v1/gui/`, and their
+     `v2/` counterparts, derived from MonoGS, https://github.com/muskie82/MonoGS):
+     academic/research-only non-commercial license
+     (https://github.com/muskie82/MonoGS/blob/main/LICENSE.md);
    - `v1/gaussian_splatting/`, `v2/gaussian_splatting/`
      (from https://github.com/graphdeco-inria/gaussian-splatting):
      research-only, non-commercial license (see `LICENSE.md` inside each folder);
@@ -31,7 +36,9 @@ research and educational purposes only.
      https://github.com/guoxf304/SynPano-Dataset, first 80 frames resized to
      960x480 with sorted pose JSON files, licensed under CC BY-NC-SA 4.0).
    Your use of these components is additionally restricted by their
-   respective licenses (see Dependencies.md).
+   respective licenses (see Dependencies.md), and nothing in this license
+   grants broader rights over any third-party component than its upstream
+   license permits.
 
 3. No warranty. This software is provided "as is", without warranty of any
    kind, express or implied, including but not limited to the warranties of

@@ -4,9 +4,10 @@
 In this document we list all third-party code included in PanoGS-SLAM and upstream projects upon which this repository is built.
 
 ##### Base SLAM Architecture: MonoGS
-MonoGS (CVPR 2024 Highlight, *"Gaussian Splatting SLAM"*) provides the base monocular 3D Gaussian Splatting SLAM architecture.
+MonoGS (CVPR 2024 Highlight, *"Gaussian Splatting SLAM"*) provides the base monocular 3D Gaussian Splatting SLAM architecture. Please follow the non-commercial research license of MonoGS.
 
 - URL: https://github.com/muskie82/MonoGS
+- License URL: https://github.com/muskie82/MonoGS/blob/main/LICENSE.md
 
 ##### Code in `v1/gaussian_splatting/` and `v2/gaussian_splatting/`
 Please follow the non-commercial research license of 3D Gaussian Splatting.

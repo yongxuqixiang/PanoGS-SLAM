@@ -15,6 +15,7 @@ Usage:
 import argparse
 from copy import deepcopy
 import json
+import os
 
 import matplotlib
 
@@ -146,7 +147,11 @@ def evaluate_trajectory(poses_gt, poses_est, monocular=True, output="trajectory_
     )
     ax.legend()
 
+    out_dir = os.path.dirname(output)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     plt.savefig(output, dpi=150)
+    plt.close(fig)
     print(f"Trajectory comparison saved to: {output}")
     return ate_rmse
 

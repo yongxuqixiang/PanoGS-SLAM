@@ -64,6 +64,7 @@ FastRasterizeBackwardCUDA(
     const torch::Tensor& cov3D_precomp,
     const torch::Tensor& viewmatrix,
     const torch::Tensor& dL_dout_color,
+    const torch::Tensor& dL_dout_opacity,
     const torch::Tensor& sh,
     const int degree,
     const torch::Tensor& campos,
