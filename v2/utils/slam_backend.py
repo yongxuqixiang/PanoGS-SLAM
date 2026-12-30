@@ -1045,8 +1045,9 @@ class BackEnd(mp.Process):
 
     @staticmethod
     def _parent_alive():
-        """Detect that the main process died (e.g. SIGKILL) and we are orphaned."""
-        return os.getppid() != 1
+        """Detect that the main thread is gone (safe inside containers where parent PID may be 1)."""
+        import threading
+        return threading.main_thread().is_alive()
 
     def _hole_seed_keyframes(self, max_new: int = 15000):
         kf_list = list(self.viewpoints.values())
@@ -1069,6 +1070,8 @@ class BackEnd(mp.Process):
                 op_m = pkg["opacity"].squeeze(0)
                 dep_m = pkg["depth"].squeeze(0)
                 hole = op_m < 0.85
+                if getattr(cam, "mask", None) is not None:
+                    hole = hole & (cam.mask.to(op_m.device).squeeze(0) > 0.5)
                 stride_mask = torch.zeros_like(hole)
                 stride_mask[2::4, 2::4] = True
                 ys, xs = torch.nonzero(hole & stride_mask, as_tuple=True)
@@ -1216,6 +1219,26 @@ class BackEnd(mp.Process):
                 random.randint(0, len(viewpoint_idx_stack) - 1)
             )
             viewpoint_cam = self.viewpoints[viewpoint_cam_idx]
+            gt_image = viewpoint_cam.original_image.cuda()
+            if (
+                gate is not None
+                and iteration > gate_start
+                and os.environ.get("PANOGS_FAST_ENGINE") == "1"
+            ):
+                # Probe loss under no_grad so skipped draws never allocate fast-engine backward state.
+                with torch.no_grad():
+                    probe_img = render(
+                        viewpoint_cam, self.gaussians, self.pipeline_params, self.background
+                    )["render"]
+                    probe_loss = (1.0 - self.opt_params.lambda_dssim) * l1_loss(
+                        probe_img, gt_image
+                    ) + self.opt_params.lambda_dssim * (
+                        1.0 - structural_similarity(probe_img, gt_image)
+                    )
+                if not gate.use_backward(viewpoint_cam_idx, probe_loss.item()):
+                    self.gaussians.update_learning_rate(iteration)
+                    continue
+
             render_pkg = render(
                 viewpoint_cam, self.gaussians, self.pipeline_params, self.background
             )
@@ -1225,12 +1248,15 @@ class BackEnd(mp.Process):
                 render_pkg["radii"],
             )
 
-            gt_image = viewpoint_cam.original_image.cuda()
             Ll1 = l1_loss(image, gt_image)
             loss = (1.0 - self.opt_params.lambda_dssim) * (
                 Ll1
             ) + self.opt_params.lambda_dssim * (1.0 - structural_similarity(image, gt_image))
-            if gate is not None and iteration > gate_start:
+            if (
+                gate is not None
+                and iteration > gate_start
+                and os.environ.get("PANOGS_FAST_ENGINE") != "1"
+            ):
                 if not gate.use_backward(viewpoint_cam_idx, loss.detach().item()):
                     self.gaussians.update_learning_rate(iteration)
                     continue
@@ -1273,9 +1299,15 @@ class BackEnd(mp.Process):
         self.frontend_queue.put(msg)
 
     def run(self):
-        self.backend_stream = torch.cuda.Stream(priority=0)
-        with torch.cuda.stream(self.backend_stream):
-            self._run_loop()
+        self.fatal_error = None
+        try:
+            self.backend_stream = torch.cuda.Stream(priority=0)
+            with torch.cuda.stream(self.backend_stream):
+                self._run_loop()
+        except BaseException as e:
+            self.fatal_error = e
+            Log(f"Backend thread failed: {e}", tag="BackEnd")
+            raise
 
     def _record_incoming_streams(self, viewpoint, depth_map=None, last_render_opacity=None):
         s = self.backend_stream
@@ -1337,7 +1369,7 @@ class BackEnd(mp.Process):
                     self.pause = False
                 elif data[0] == "color_refinement":
                     self.color_refinement()
-                    self.push_to_frontend()
+                    self.push_to_frontend(tag="color_refinement_done")
                 elif data[0] == "init":
                     cur_frame_idx = data[1]
                     viewpoint = data[2]

@@ -1,10 +1,11 @@
 import math
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
 class ViewProgress:
-    loss_ema: float | None = None
+    loss_ema: Optional[float] = None
     draws: int = 0
     updates: int = 0
 

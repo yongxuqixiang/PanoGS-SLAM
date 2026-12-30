@@ -12,17 +12,24 @@ research and educational purposes only.
    commercial purpose without prior written permission from the authors.
 
 2. Third-party components. This repository builds upon and redistributes
-   several third-party components, each governed by its own license:
-   - gaussian_splatting/ (from https://github.com/graphdeco-inria/gaussian-splatting):
-     research-only, non-commercial license (see gaussian_splatting/LICENSE.md);
-   - submodules/odgs-gaussian-rasterization (derived from ODGS,
-     https://github.com/esw0116/odgs);
-   - submodules/diff-gaussian-rasterization-w-pose and submodules/simple-knn
+   several third-party components (present under `v1/` and `v2/`), each
+   governed by its own license:
+   - `v1/gaussian_splatting/`, `v2/gaussian_splatting/`
+     (from https://github.com/graphdeco-inria/gaussian-splatting):
+     research-only, non-commercial license (see `LICENSE.md` inside each folder);
+   - `v1/submodules/odgs-gaussian-rasterization/`,
+     `v2/submodules/odgs-gaussian-rasterization/`
+     (derived from ODGS, https://github.com/esw0116/odgs);
+   - `v1/submodules/simple-knn/`, `v2/submodules/simple-knn/`
      (derived from 3D Gaussian Splatting / MonoGS,
      https://github.com/muskie82/MonoGS);
-   - BiFuse (https://github.com/yuhsuanyeh/BiFuse);
-   - gui/gl_render (from GaussianSplattingViewer,
-     https://github.com/limacv/GaussianSplattingViewer).
+   - `v1/BiFuse/`, `v2/BiFuse/` (https://github.com/yuhsuanyeh/BiFuse);
+   - `v1/gui/gl_render/`, `v2/gui/gl_render/`
+     (from GaussianSplattingViewer,
+     https://github.com/limacv/GaussianSplattingViewer);
+   - `datasets/example/` (derived from the SynPano *meetingroom* sequence,
+     https://github.com/guoxf304/SynPano-Dataset, first 80 frames resized to
+     960x480 with sorted pose JSON files, licensed under CC BY-NC-SA 4.0).
    Your use of these components is additionally restricted by their
    respective licenses (see Dependencies.md).
 
@@ -37,11 +44,13 @@ research and educational purposes only.
 4. Attribution. If you use this software in your research, please cite:
 
    @inproceedings{mao2026panogsslam,
-     title     = {{PanoGS-SLAM: Panoramic 3D Gaussian Splatting SLAM}},
      author    = {Mao, Yongqi and Shi, Hao and Zhang, Yufan and Yi, Zhonghua
                   and Guo, Xiangfei and Wang, Kaiwei},
-     booktitle = {IEEE/RSJ International Conference on Intelligent Robots
+     booktitle = {2026 IEEE/RSJ International Conference on Intelligent Robots
                   and Systems (IROS)},
+     title     = {PanoGS-SLAM: Panoramic 3D Gaussian Splatting SLAM},
      year      = {2026},
-     note      = {arXiv:2609.17387}
+     pages     = {6705-6712},
+     publisher = {IEEE},
+     doi       = {10.1109/IROS61738.2026.11777007}
    }

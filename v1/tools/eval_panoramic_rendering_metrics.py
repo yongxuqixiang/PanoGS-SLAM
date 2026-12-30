@@ -5,7 +5,9 @@ Panoramic rendering-quality evaluation.
 Computes PSNR / SSIM / LPIPS for equirectangular panoramas.
 """
 
+import importlib.machinery
 import os
+import re
 import sys
 import numpy as np
 import torch
@@ -21,8 +23,24 @@ from torchmetrics.functional import peak_signal_noise_ratio as psnr
 from torchmetrics.functional import structural_similarity_index_measure as ssim
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
-# Imports
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+# Imports (add parent version dir and any locally built in-place CUDA extensions)
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+while _REPO_DIR in sys.path:
+    sys.path.remove(_REPO_DIR)
+sys.path.insert(0, _REPO_DIR)
+_VALID_EXT_NAMES = {f"_C{suf}" for suf in importlib.machinery.EXTENSION_SUFFIXES}
+for _rel_dir, _pkg_name in (
+    ("submodules/odgs-gaussian-rasterization", "odgs_gaussian_rasterization"),
+    ("submodules/simple-knn", "simple_knn"),
+):
+    _sub_dir = os.path.join(_REPO_DIR, _rel_dir)
+    _pkg_dir = os.path.join(_sub_dir, _pkg_name)
+    if os.path.isdir(_pkg_dir) and any(
+        os.path.isfile(os.path.join(_pkg_dir, name)) for name in _VALID_EXT_NAMES
+    ):
+        while _sub_dir in sys.path:
+            sys.path.remove(_sub_dir)
+        sys.path.insert(0, _sub_dir)
 from gaussian_splatting.scene.gaussian_model import GaussianModel
 from gaussian_splatting.gaussian_renderer import render
 from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2, focal2fov
@@ -109,36 +127,55 @@ def load_camera_trajectory(traj_file: str) -> Dict[float, Tuple[np.ndarray, np.n
     return poses
 
 
+def _parse_filename_timestamp(filename: str):
+    """Parse a numeric timestamp from an image filename, mirroring PanoramicDataset."""
+    stem = os.path.splitext(filename)[0]
+    try:
+        return float(stem)
+    except ValueError:
+        nums = re.findall(r"\d+", stem)
+        return float("".join(nums)) if nums else None
+
+
 def load_images_from_directory(image_dir: str) -> Dict[int, str]:
     """
-    Load images from a directory, sorted by filename.
-    
+    Load images from a directory, sorted numerically by parsed timestamp when available.
+
     Args:
         image_dir: image directory
-    
+
     Returns:
         {index: image_path} dict
     """
     image_map = {}
-    
+
     # Supported image formats
     valid_extensions = ('.png', '.jpg', '.jpeg', '.PNG', '.JPG', '.JPEG')
-    
-    # Collect the image files
-    image_files = []
+
+    # Collect and sort image files numerically (falling back to filename order)
+    image_files = [f for f in os.listdir(image_dir) if f.endswith(valid_extensions)]
+    image_files.sort(key=lambda f: (
+        _parse_filename_timestamp(f) is None,
+        _parse_filename_timestamp(f) or 0.0,
+        f,
+    ))
+
+    for idx, filename in enumerate(image_files):
+        image_map[idx] = os.path.join(image_dir, filename)
+
+    return image_map
+
+
+def build_timestamp_image_map(image_dir: str) -> Dict[float, str]:
+    """Map parsed numeric filename timestamp -> full image path."""
+    valid_extensions = ('.png', '.jpg', '.jpeg', '.PNG', '.JPG', '.JPEG')
+    ts_map: Dict[float, str] = {}
     for f in os.listdir(image_dir):
         if f.endswith(valid_extensions):
-            image_files.append(f)
-    
-    # Sort by filename
-    image_files.sort()
-    
-    # Build the mapping
-    for idx, filename in enumerate(image_files):
-        image_path = os.path.join(image_dir, filename)
-        image_map[idx] = image_path
-    
-    return image_map
+            ts = _parse_filename_timestamp(f)
+            if ts is not None:
+                ts_map[ts] = os.path.join(image_dir, f)
+    return ts_map
 
 
 def detect_sh_degree(ply_file: str) -> int:
@@ -763,7 +800,7 @@ def main():
                         help="number of viewports (for viewport PSNR)")
     parser.add_argument("--viewport_fov_h", type=float, default=120.0,
                         help="viewport horizontal FOV (deg)")
-    parser.add_argument("--viewport_fov_v", type=float, default=90.0,
+    parser.add_argument("--viewport_fov_v", type=float, default=60.0,
                         help="viewport vertical FOV (deg)")
     parser.add_argument("--mask_file", type=str, default=None,
                         help="mask file (white=exclude, black=evaluate)")
@@ -784,13 +821,14 @@ def main():
     # Pinhole camera parameters (viewport-based PSNR)
     pinhole_params = None
     if args.use_viewport_psnr:
+        vp_w, vp_h = 960, 480
         pinhole_params = {
-            "fx": 277.12812921102045,
-            "fy": 415.6921938165307,
-            "cx": 480.0,
-            "cy": 240.0,
-            "width": 960,
-            "height": 480
+            "fx": (vp_w / 2.0) / float(np.tan(np.deg2rad(args.viewport_fov_h) / 2.0)),
+            "fy": (vp_h / 2.0) / float(np.tan(np.deg2rad(args.viewport_fov_v) / 2.0)),
+            "cx": vp_w / 2.0,
+            "cy": vp_h / 2.0,
+            "width": vp_w,
+            "height": vp_h
         }
         print(f"\nPinhole viewport parameters:")
         print(f"  resolution: {pinhole_params['width']} x {pinhole_params['height']}")
@@ -898,29 +936,38 @@ def main():
     print("=" * 60)
     
     timestamps = sorted(poses.keys())
-    # Match the number of images and poses
-    num_frames = min(len(poses), len(image_map))
+    ts_image_map = build_timestamp_image_map(args.image_dir)
+    ts_keys = sorted(ts_image_map.keys())
+    use_ts_matching = any(ts in ts_image_map for ts in timestamps)
+    num_frames = len(timestamps) if use_ts_matching else min(len(poses), len(image_map))
     eval_indices = list(range(0, num_frames, args.interval))
-    
+
     results = []
     failed_frames = []
-    
+
     for idx in tqdm(eval_indices, desc="evaluating"):
-        # Get the pose
         if idx >= len(timestamps):
             print(f"\nwarning: index {idx} out of trajectory range, skipping")
             continue
-        
+
         timestamp = timestamps[idx]
         R, t = poses[timestamp]
-        
-        # Get the GT image path
-        if idx not in image_map:
-            print(f"\nwarning: no GT image for index {idx}, skipping")
+
+        # Prefer exact/nearest timestamp matching; fall back to numeric-sorted index only if unavailable
+        gt_path = None
+        if use_ts_matching:
+            gt_path = ts_image_map.get(timestamp)
+            if gt_path is None and ts_keys:
+                nearest_ts = min(ts_keys, key=lambda k: abs(k - timestamp))
+                if abs(nearest_ts - timestamp) <= 1e-6:
+                    gt_path = ts_image_map[nearest_ts]
+        else:
+            gt_path = image_map.get(idx)
+
+        if gt_path is None:
+            print(f"\nwarning: no GT image for frame index {idx} (timestamp={timestamp}), skipping")
             failed_frames.append(idx)
             continue
-        
-        gt_path = image_map[idx]
         if not os.path.exists(gt_path):
             print(f"\nwarning: GT image not found: {gt_path}, skipping")
             failed_frames.append(idx)
@@ -1111,6 +1158,8 @@ def main():
         print(f"failed frames: {len(failed_frames)}")
         if failed_frames:
             print(f"failed indices: {failed_frames[:10]}{'...' if len(failed_frames) > 10 else ''}")
+        print("=" * 60)
+        sys.exit(1)
     
     print("=" * 60)
 

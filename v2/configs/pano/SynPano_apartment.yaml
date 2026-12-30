@@ -19,7 +19,6 @@ Dataset:
   pcd_downsample: 8
   pcd_downsample_init: 8
 
-# v4: use livingroom success recipe
 Training:
   tracking_itr_num: 100
   mapping_itr_num: 150

@@ -525,7 +525,7 @@ class BackEnd(mp.Process):
                     self.pause = False
                 elif data[0] == "color_refinement":
                     self.color_refinement()
-                    self.push_to_frontend()
+                    self.push_to_frontend(tag="color_refinement_done")
                 elif data[0] == "init":
                     cur_frame_idx = data[1]
                     viewpoint = data[2]

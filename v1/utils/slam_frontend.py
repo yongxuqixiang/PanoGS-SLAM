@@ -134,20 +134,21 @@ class FrontEnd(mp.Process):
         self.use_depth_estimation = config.get("depth_estimation", {}).get("enabled", False)
 
         # Visualization config
+        base_save_dir = config.get("Results", {}).get("save_dir") or "results"
         self.save_depth_visualization = config.get("depth_estimation", {}).get("save_visualization", True)
-        self.visualization_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "depth_visualization")
+        self.visualization_dir = os.path.join(base_save_dir, "depth_visualization")
 
         # Rendered-image saving config
         self.save_render_images = config.get("Results", {}).get("save_render_images", True)
-        self.render_images_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "render_images")
+        self.render_images_dir = os.path.join(base_save_dir, "render_images")
         self.render_images_interval = config.get("Results", {}).get("render_images_interval", 100)  # save every 100 frames
         self.save_render_depth = config.get("Results", {}).get("save_render_depth", True)
-        self.render_depth_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "render_depth")
+        self.render_depth_dir = os.path.join(base_save_dir, "render_depth")
         
         
         # Edge-loss visualization config
         self.save_edge_loss_visualization = config.get("Training", {}).get("save_edge_loss_visualization", False)
-        self.edge_loss_visualization_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "edge_loss_visualization")
+        self.edge_loss_visualization_dir = os.path.join(base_save_dir, "edge_loss_visualization")
         self.edge_loss_visualization_interval = config.get("Training", {}).get("edge_loss_visualization_interval", 10)  # save every 10 frames
         
     def set_hyperparams(self):
@@ -1102,16 +1103,10 @@ class FrontEnd(mp.Process):
                         )
                     break
 
-                if self.requested_init:
-                    time.sleep(0.01)
-                    continue
-
-                if self.single_thread and self.requested_keyframe > 0:
-                    time.sleep(0.01)
-                    continue
-
-                # if self.requested_keyframe > 0:
-                if not self.initialized and self.requested_keyframe > 0:
+                if self.requested_init or (self.single_thread and self.requested_keyframe > 0) or (not self.initialized and self.requested_keyframe > 0):
+                    bp = getattr(self, "backend_process", None)
+                    if bp is not None and not bp.is_alive():
+                        raise RuntimeError("Backend worker exited unexpectedly while frontend was waiting")
                     time.sleep(0.01)
                     continue
                 print("cur_frame_idx : ",cur_frame_idx)

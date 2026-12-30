@@ -25,6 +25,5 @@ Training:
   gaussian_update_every: 80
   gaussian_update_offset: 40
 
-# v4: enable BiFuse depth prior (matches meetingroom success recipe)
 depth_estimation:
   enabled: true

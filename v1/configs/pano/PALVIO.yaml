@@ -8,7 +8,7 @@
 #   dataset_path_image → datasets/PALVIO/IDxx/pro_images_test
 #
 # All PALVIO sequences (ID01–ID10) share the same hyper-parameters.
-# The mask is required: PAL cameras have ~25% blind-zone pixels (pure black).
+# The mask is required: the bundled PAL blind-zone mask excludes ~56% invalid pixels (white = masked).
 
 inherit_from: "configs/pano/base_config.yaml"
 

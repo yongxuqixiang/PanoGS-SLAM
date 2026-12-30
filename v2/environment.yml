@@ -1,28 +1,36 @@
-name: panogs-slam
+name: panogs
 channels:
-  - pytorch
   - conda-forge
   - defaults
 dependencies:
-  - cudatoolkit=11.6
-  - plyfile=0.8.1
-  - python=3.7.13
-  - pip=22.3.1
-  - pytorch=1.12.1
-  - torchaudio=0.12.1
-  - torchvision=0.13.1
-  - tqdm
+  - python=3.10
+  - pip
+  - ninja
   - pip:
-    - opencv-python==4.8.1.78
+    # Note: recent PyTorch Linux wheels on PyPI default to CUDA 13.
+    # PyTorch's CUDA extension builder requires matching the major CUDA version of
+    # your system `nvcc --version` (plus a supported `g++`). On CUDA 12.x, reinstall with:
+    #   pip install --force-reinstall torch torchvision --index-url https://download.pytorch.org/whl/cu124
+    - torch
+    - torchvision
+    - numpy
+    - scipy
+    - pyyaml
+    - tqdm
+    - plyfile
+    - pillow
+    - matplotlib
+    - opencv-python
     - munch
     - trimesh
-    - evo==1.11.0
-    - open3d==0.17.0
-    - torchmetrics==0.9.3
+    - evo
+    - open3d
+    - torchmetrics
+    - imgviz
+    - imageio
     - PyOpenGL
     - glfw
     - PyGLM
     - wandb
     - lpips
     - rich
-    - ruff

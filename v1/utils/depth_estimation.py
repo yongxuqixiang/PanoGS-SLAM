@@ -3,6 +3,7 @@ Panoramic depth prior based on BiFuse (monocular 360 depth estimation).
 Used to bootstrap the Gaussian map from the first frame.
 """
 
+import inspect
 import os
 import sys
 import torch
@@ -53,23 +54,44 @@ class BiFuseDepthEstimator:
             # Import the BiFuse model
             from models.FCRN import MyModel as BiFuseModel
             
-            # Create the model instance
+            # Resolve pretrained weights first (also check parent repo root when running inside v1/)
+            if not os.path.exists(self.pretrained_path) and not os.path.isabs(self.pretrained_path):
+                parent_candidate = os.path.join("..", self.pretrained_path)
+                if os.path.exists(parent_candidate):
+                    self.pretrained_path = parent_candidate
+            has_ckpt = os.path.exists(self.pretrained_path)
+
+            # Skip downloading ImageNet ResNet50 weights when a full BiFuse checkpoint exists
             self.model = BiFuseModel(
                 layers=50,
                 decoder="upproj",
                 output_size=None,
                 in_channels=3,
-                pretrained=True
+                pretrained=not has_ckpt
             )
-            
-            # Load pretrained weights (also check parent repo root when running inside v1/)
-            if not os.path.exists(self.pretrained_path) and not os.path.isabs(self.pretrained_path):
-                parent_candidate = os.path.join("..", self.pretrained_path)
-                if os.path.exists(parent_candidate):
-                    self.pretrained_path = parent_candidate
-            if os.path.exists(self.pretrained_path):
+
+            if has_ckpt:
                 print(f"Loading BiFuse pretrained weights: {self.pretrained_path}")
-                params = torch.load(self.pretrained_path, map_location='cpu')
+                trust_ckpt = os.environ.get("PANOGS_TRUST_BIFUSE_CKPT") == "1"
+                supports_weights_only = "weights_only" in inspect.signature(torch.load).parameters
+                if supports_weights_only:
+                    try:
+                        params = torch.load(self.pretrained_path, map_location="cpu", weights_only=True)
+                    except Exception as load_err:
+                        if trust_ckpt:
+                            params = torch.load(self.pretrained_path, map_location="cpu", weights_only=False)
+                        else:
+                            raise RuntimeError(
+                                f"Refusing unsafe pickle load for {self.pretrained_path}: {load_err}. "
+                                "Verify the checkpoint source and set PANOGS_TRUST_BIFUSE_CKPT=1 to allow weights_only=False."
+                            ) from load_err
+                elif trust_ckpt:
+                    params = torch.load(self.pretrained_path, map_location="cpu")
+                else:
+                    raise RuntimeError(
+                        f"Installed PyTorch ({torch.__version__}) does not support torch.load(..., weights_only=True). "
+                        "Upgrade PyTorch (>= 1.13) or verify the checkpoint source and set PANOGS_TRUST_BIFUSE_CKPT=1."
+                    )
                 self.model.load_state_dict(params, strict=False)
             else:
                 print(f"Warning: pretrained weights not found: {self.pretrained_path}")

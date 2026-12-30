@@ -211,42 +211,43 @@ def evaluate_evo(poses_gt, poses_est, plot_dir, label, monocular=False, final=Fa
     #     traj_ref, traj_est_aligned, ape_metric.error, plot_dir, label
     # )
 
-    with open(
-        os.path.join(plot_dir, "stats_{}.json".format(str(label))),
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(ape_stats, f, indent=4)
+    if plot_dir is not None:
+        with open(
+            os.path.join(plot_dir, "stats_{}.json".format(str(label))),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(ape_stats, f, indent=4)
 
-    plot_mode = evo.tools.plot.PlotMode.xy
-    fig = plt.figure()
-    ax = evo.tools.plot.prepare_axis(fig, plot_mode)
-    
-    # Show reflection info in the title
-    title = f"ATE RMSE: {ape_stat:.4f}m"
-    if reflection_info['reflection_applied']:
-        reflected_axes = [axis for axis in ['x', 'y', 'z'] if reflection_info[f'{axis}_reflected']]
-        title += f" (Reflection corrected: {','.join(reflected_axes)}-axis)"
-    ax.set_title(title)
-    
-    evo.tools.plot.traj(ax, plot_mode, traj_ref, "--", "gray", "gt")
-    try:
-        # Try a colored trajectory via traj_colormap
-        evo.tools.plot.traj_colormap(
-            ax,
-            traj_est_aligned,
-            ape_metric.error,
-            plot_mode,
-            min_map=ape_stats["min"],
-            max_map=ape_stats["max"],
-        )
-    except (ValueError, AttributeError) as e:
-        # Fall back to a single-color trajectory if the colorbar fails
-        Log(f"Warning: Failed to create colorbar for trajectory plot: {e}, using single color instead")
-        evo.tools.plot.traj(ax, plot_mode, traj_est_aligned, "-", "blue", "est")
-    ax.legend()
-    plt.savefig(os.path.join(plot_dir, "evo_2dplot_{}.png".format(str(label))), dpi=90)
-    plt.close(fig)  # free memory
+        plot_mode = evo.tools.plot.PlotMode.xy
+        fig = plt.figure()
+        ax = evo.tools.plot.prepare_axis(fig, plot_mode)
+
+        # Show reflection info in the title
+        title = f"ATE RMSE: {ape_stat:.4f}m"
+        if reflection_info['reflection_applied']:
+            reflected_axes = [axis for axis in ['x', 'y', 'z'] if reflection_info[f'{axis}_reflected']]
+            title += f" (Reflection corrected: {','.join(reflected_axes)}-axis)"
+        ax.set_title(title)
+
+        evo.tools.plot.traj(ax, plot_mode, traj_ref, "--", "gray", "gt")
+        try:
+            # Try a colored trajectory via traj_colormap
+            evo.tools.plot.traj_colormap(
+                ax,
+                traj_est_aligned,
+                ape_metric.error,
+                plot_mode,
+                min_map=ape_stats["min"],
+                max_map=ape_stats["max"],
+            )
+        except (ValueError, AttributeError) as e:
+            # Fall back to a single-color trajectory if the colorbar fails
+            Log(f"Warning: Failed to create colorbar for trajectory plot: {e}, using single color instead")
+            evo.tools.plot.traj(ax, plot_mode, traj_est_aligned, "-", "blue", "est")
+        ax.legend()
+        plt.savefig(os.path.join(plot_dir, "evo_2dplot_{}.png".format(str(label))), dpi=90)
+        plt.close(fig)  # free memory
 
     return ape_stat, detailed_comparison
 # def evaluate_evo(poses_gt, poses_est, plot_dir, label, monocular=False, final = False):
@@ -322,16 +323,17 @@ def eval_ate(frames, kf_ids, save_dir, iterations, final=False, monocular=False)
     trj_data["trj_est"] = trj_est
     trj_data["trj_gt"] = trj_gt
 
-    plot_dir = os.path.join(save_dir, "plot")
-    mkdir_p(plot_dir)
-
     label_evo = "final" if final else "{:04}".format(iterations)
-    with open(
-        os.path.join(plot_dir, f"trj_{label_evo}.json"), "w", encoding="utf-8"
-    ) as f:
-        json.dump(trj_data, f, indent=4)
+    plot_dir = None
+    if save_dir is not None:
+        plot_dir = os.path.join(save_dir, "plot")
+        mkdir_p(plot_dir)
+        with open(
+            os.path.join(plot_dir, f"trj_{label_evo}.json"), "w", encoding="utf-8"
+        ) as f:
+            json.dump(trj_data, f, indent=4)
 
-    ate = evaluate_evo(
+    ate, _ = evaluate_evo(
         poses_gt=trj_gt_np,
         poses_est=trj_est_np,
         plot_dir=plot_dir,
@@ -339,8 +341,9 @@ def eval_ate(frames, kf_ids, save_dir, iterations, final=False, monocular=False)
         monocular=monocular,
         final=final
     )
-    wandb.log({"frame_idx": latest_frame_idx, "ate": ate})
-    return ate
+    if save_dir is not None:
+        wandb.log({"frame_idx": latest_frame_idx, "ate": float(ate)})
+    return float(ate)
 
 
 def eval_rendering(
@@ -354,40 +357,32 @@ def eval_rendering(
     iteration="final",
 ):
     interval = 5
-    img_pred, img_gt, saved_frame_idx = [], [], []
-    end_idx = len(frames) - 1 if iteration == "final" or "before_opt" else iteration
+    frame_ids = sorted(frames.keys())
+    if iteration in ("final", "before_opt", "after_opt"):
+        sampled_ids = frame_ids[:-1:interval] if len(frame_ids) > 1 else frame_ids
+    else:
+        sampled_ids = [idx for idx in frame_ids if idx < iteration][::interval]
     psnr_array, ssim_array, lpips_array = [], [], []
     cal_lpips = LearnedPerceptualImagePatchSimilarity(
         net_type="alex", normalize=True
     ).to("cuda")
-    for idx in range(0, end_idx, interval):
-        # if idx in kf_indices:
-        #     continue
-        saved_frame_idx.append(idx)
-        frame = frames[idx]
-        gt_image, _, _ = dataset[idx]
+    with torch.no_grad():
+        for idx in sampled_ids:
+            frame = frames[idx]
+            gt_image, _, _ = dataset[idx]
 
-        rendering = render(frame, gaussians, pipe, background)["render"]
-        image = torch.clamp(rendering, 0.0, 1.0)
+            rendering = render(frame, gaussians, pipe, background)["render"]
+            image = torch.clamp(rendering, 0.0, 1.0)
 
-        gt = (gt_image.cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
-        pred = (image.detach().cpu().numpy().transpose((1, 2, 0)) * 255).astype(
-            np.uint8
-        )
-        gt = cv2.cvtColor(gt, cv2.COLOR_BGR2RGB)
-        pred = cv2.cvtColor(pred, cv2.COLOR_BGR2RGB)
-        img_pred.append(pred)
-        img_gt.append(gt)
+            mask = gt_image > 0
 
-        mask = gt_image > 0
+            psnr_score = psnr((image[mask]).unsqueeze(0), (gt_image[mask]).unsqueeze(0))
+            ssim_score = ssim((image).unsqueeze(0), (gt_image).unsqueeze(0))
+            lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0))
 
-        psnr_score = psnr((image[mask]).unsqueeze(0), (gt_image[mask]).unsqueeze(0))
-        ssim_score = ssim((image).unsqueeze(0), (gt_image).unsqueeze(0))
-        lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0))
-
-        psnr_array.append(psnr_score.item())
-        ssim_array.append(ssim_score.item())
-        lpips_array.append(lpips_score.item())
+            psnr_array.append(psnr_score.item())
+            ssim_array.append(ssim_score.item())
+            lpips_array.append(lpips_score.item())
 
     output = dict()
     output["mean_psnr"] = float(np.mean(psnr_array))
@@ -399,14 +394,11 @@ def eval_rendering(
         tag="Eval",
     )
 
-    psnr_save_dir = os.path.join(save_dir, "psnr", str(iteration))
-    mkdir_p(psnr_save_dir)
-
-    json.dump(
-        output,
-        open(os.path.join(psnr_save_dir, "final_result.json"), "w", encoding="utf-8"),
-        indent=4,
-    )
+    if save_dir is not None:
+        psnr_save_dir = os.path.join(save_dir, "psnr", str(iteration))
+        mkdir_p(psnr_save_dir)
+        with open(os.path.join(psnr_save_dir, "final_result.json"), "w", encoding="utf-8") as f:
+            json.dump(output, f, indent=4)
     return output
 
 
@@ -519,42 +511,37 @@ def eval_panoramic_rendering(
     pinhole_intrinsics=None,
 ):
     interval = 5
-    img_pred, img_gt, saved_frame_idx = [], [], []
-    end_idx = len(frames) - 1 if iteration == "final" or "before_opt" else iteration
+    frame_ids = sorted(frames.keys())
+    if iteration in ("final", "before_opt", "after_opt"):
+        sampled_ids = frame_ids[:-1:interval] if len(frame_ids) > 1 else frame_ids
+    else:
+        sampled_ids = [idx for idx in frame_ids if idx < iteration][::interval]
     psnr_array, ssim_array, lpips_array = [], [], []
     cal_lpips = LearnedPerceptualImagePatchSimilarity(
         net_type="alex", normalize=True
     ).to("cuda")
-    for idx in range(0, end_idx, interval):
-        # if idx in kf_indices:
-        #     continue
-        saved_frame_idx.append(idx)
-        frame = frames[idx]
-        gt_image, _, _ = dataset[idx]
-        rendering = render(frame, gaussians, pipe, background)["render"]
-        image = torch.clamp(rendering, 0.0, 1.0)
-        gt = (gt_image.cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
-        pred = (image.detach().cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
-        gt = cv2.cvtColor(gt, cv2.COLOR_BGR2RGB)
-        pred = cv2.cvtColor(pred, cv2.COLOR_BGR2RGB)
-        img_pred.append(pred)
-        img_gt.append(gt)
+    with torch.no_grad():
+        for idx in sampled_ids:
+            frame = frames[idx]
+            gt_image, _, _ = dataset[idx]
+            rendering = render(frame, gaussians, pipe, background)["render"]
+            image = torch.clamp(rendering, 0.0, 1.0)
 
-        pred_viewports = sample_three_viewports(image, pinhole_intrinsics)
-        gt_viewports = sample_three_viewports(gt_image, pinhole_intrinsics)
-        psnr_scores, ssim_scores, lpips_scores = [], [], []
-        for pred_vp, gt_vp in zip(pred_viewports, gt_viewports):
-            mask = gt_vp > 0
-            psnr_score = psnr((pred_vp[mask]).unsqueeze(0), (gt_vp[mask]).unsqueeze(0))
-            ssim_score = ssim(pred_vp.unsqueeze(0), gt_vp.unsqueeze(0))
-            lpips_score = cal_lpips(pred_vp.unsqueeze(0), gt_vp.unsqueeze(0))
-            psnr_scores.append(psnr_score.item())
-            ssim_scores.append(ssim_score.item())
-            lpips_scores.append(lpips_score.item())
+            pred_viewports = sample_three_viewports(image, pinhole_intrinsics)
+            gt_viewports = sample_three_viewports(gt_image, pinhole_intrinsics)
+            psnr_scores, ssim_scores, lpips_scores = [], [], []
+            for pred_vp, gt_vp in zip(pred_viewports, gt_viewports):
+                mask = gt_vp > 0
+                psnr_score = psnr((pred_vp[mask]).unsqueeze(0), (gt_vp[mask]).unsqueeze(0))
+                ssim_score = ssim(pred_vp.unsqueeze(0), gt_vp.unsqueeze(0))
+                lpips_score = cal_lpips(pred_vp.unsqueeze(0), gt_vp.unsqueeze(0))
+                psnr_scores.append(psnr_score.item())
+                ssim_scores.append(ssim_score.item())
+                lpips_scores.append(lpips_score.item())
 
-        psnr_array.append(float(np.mean(psnr_scores)))
-        ssim_array.append(float(np.mean(ssim_scores)))
-        lpips_array.append(float(np.mean(lpips_scores)))
+            psnr_array.append(float(np.mean(psnr_scores)))
+            ssim_array.append(float(np.mean(ssim_scores)))
+            lpips_array.append(float(np.mean(lpips_scores)))
     output = dict()
     output["mean_psnr"] = float(np.mean(psnr_array))
     output["mean_ssim"] = float(np.mean(ssim_array))
@@ -563,13 +550,11 @@ def eval_panoramic_rendering(
         f'mean psnr: {output["mean_psnr"]}, ssim: {output["mean_ssim"]}, lpips: {output["mean_lpips"]}',
         tag="Eval",
     )
-    psnr_save_dir = os.path.join(save_dir, "psnr", str(iteration))
-    mkdir_p(psnr_save_dir)
-    json.dump(
-        output,
-        open(os.path.join(psnr_save_dir, "final_result.json"), "w", encoding="utf-8"),
-        indent=4,
-    )
+    if save_dir is not None:
+        psnr_save_dir = os.path.join(save_dir, "psnr", str(iteration))
+        mkdir_p(psnr_save_dir)
+        with open(os.path.join(psnr_save_dir, "final_result.json"), "w", encoding="utf-8") as f:
+            json.dump(output, f, indent=4)
     return output
 
 def save_gaussians(gaussians, name, iteration, final=False):

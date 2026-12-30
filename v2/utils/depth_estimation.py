@@ -3,6 +3,7 @@ Panoramic depth prior based on BiFuse (monocular 360 depth estimation).
 Used to bootstrap the Gaussian map from the first frame.
 """
 
+import inspect
 import os
 import sys
 import torch
@@ -77,10 +78,26 @@ class BiFuseDepthEstimator:
             
             if has_ckpt:
                 print(f"Loading BiFuse pretrained weights: {self.pretrained_path}")
-                try:
-                    params = torch.load(self.pretrained_path, map_location="cpu", weights_only=True)
-                except Exception:
-                    params = torch.load(self.pretrained_path, map_location="cpu", weights_only=False)
+                trust_ckpt = os.environ.get("PANOGS_TRUST_BIFUSE_CKPT") == "1"
+                supports_weights_only = "weights_only" in inspect.signature(torch.load).parameters
+                if supports_weights_only:
+                    try:
+                        params = torch.load(self.pretrained_path, map_location="cpu", weights_only=True)
+                    except Exception as load_err:
+                        if trust_ckpt:
+                            params = torch.load(self.pretrained_path, map_location="cpu", weights_only=False)
+                        else:
+                            raise RuntimeError(
+                                f"Refusing unsafe pickle load for {self.pretrained_path}: {load_err}. "
+                                "Verify the checkpoint source and set PANOGS_TRUST_BIFUSE_CKPT=1 to allow weights_only=False."
+                            ) from load_err
+                elif trust_ckpt:
+                    params = torch.load(self.pretrained_path, map_location="cpu")
+                else:
+                    raise RuntimeError(
+                        f"Installed PyTorch ({torch.__version__}) does not support torch.load(..., weights_only=True). "
+                        "Upgrade PyTorch (>= 1.13) or verify the checkpoint source and set PANOGS_TRUST_BIFUSE_CKPT=1."
+                    )
                 incompat = self.model.load_state_dict(params, strict=False)
                 if strict_bifuse and len(incompat.missing_keys) > 0:
                     model_keys = len(self.model.state_dict())
@@ -133,7 +150,12 @@ class BiFuseDepthEstimator:
             input_tensor = self._preprocess_image(image)
             
             # Strict FP32 inference (avoids SpherePad FP16/FP32 index_put mismatch crash!)
-            with torch.inference_mode(), torch.amp.autocast("cuda", enabled=False):
+            autocast_ctx = (
+                torch.amp.autocast("cuda", enabled=False)
+                if hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
+                else torch.cuda.amp.autocast(enabled=False)
+            )
+            with torch.inference_mode(), autocast_ctx:
                 # BiFuse returns three outputs: (equi_depth, cube_depth, refine_depth)
                 _, _, depth_pred = self.model(input_tensor.float())
             depth_pred = depth_pred.float()

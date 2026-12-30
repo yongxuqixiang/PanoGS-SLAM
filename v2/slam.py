@@ -1,4 +1,5 @@
 import atexit
+import importlib.machinery
 import os
 import signal
 import sys
@@ -8,6 +9,33 @@ from datetime import datetime
 import queue
 from queue import Empty
 import threading
+
+
+def _prefer_inplace_submodules():
+    """Prepend locally built in-place CUDA extensions matching this Python ABI."""
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    valid_names = {f"_C{suf}" for suf in importlib.machinery.EXTENSION_SUFFIXES}
+    added = []
+    for rel_dir, pkg_name in (
+        ("submodules/odgs-gaussian-rasterization", "odgs_gaussian_rasterization"),
+        ("submodules/simple-knn", "simple_knn"),
+    ):
+        sub_dir = os.path.join(repo_dir, rel_dir)
+        pkg_dir = os.path.join(sub_dir, pkg_name)
+        if os.path.isdir(pkg_dir) and any(
+            os.path.isfile(os.path.join(pkg_dir, name)) for name in valid_names
+        ):
+            while sub_dir in sys.path:
+                sys.path.remove(sub_dir)
+            sys.path.insert(0, sub_dir)
+            added.append(sub_dir)
+    if added:
+        existing = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+        merged = added + [p for p in existing if p not in added]
+        os.environ["PYTHONPATH"] = os.pathsep.join(merged)
+
+
+_prefer_inplace_submodules()
 
 import torch
 import torch.multiprocessing as mp
@@ -20,7 +48,7 @@ from gaussian_splatting.utils.system_utils import mkdir_p
 from gui import gui_utils
 from utils.config_utils import load_config
 from utils.dataset import load_dataset
-from utils.eval_utils import eval_ate, eval_rendering, save_gaussians, eval_panoramic_rendering
+from utils.eval_utils import eval_ate, save_gaussians, eval_panoramic_rendering
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import FakeQueue, clone_obj
 from utils.slam_backend import BackEnd
@@ -162,6 +190,8 @@ class SLAM:
 
         q_main2vis = mp.Queue() if self.use_gui else FakeQueue()
         q_vis2main = mp.Queue() if self.use_gui else FakeQueue()
+        self.q_main2vis = q_main2vis
+        self.q_vis2main = q_vis2main
 
         self.config["Results"]["save_dir"] = save_dir
         self.config["Training"]["monocular"] = self.monocular
@@ -201,26 +231,57 @@ class SLAM:
             q_vis2main=q_vis2main,
         )
 
+        self._start_event = start
+        self._end_event = end
+
+    def _wait_backend_refinement(self):
+        while not self.frontend_queue.empty():
+            self.frontend_queue.get()
+        self.backend_queue.put(["color_refinement"])
+        timeout_s = float(os.environ.get("PANOGS_REFINE_TIMEOUT", "600"))
+        deadline = (time.monotonic() + timeout_s) if timeout_s > 0 else None
+        while True:
+            if self.frontend_queue.empty():
+                err = getattr(self.backend, "fatal_error", None)
+                if err is not None:
+                    raise RuntimeError(f"Backend worker failed during refinement: {err}") from err
+                if self.backend_process is not None and not self.backend_process.is_alive():
+                    raise RuntimeError("Backend worker exited unexpectedly during refinement")
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError(f"Timed out after {timeout_s:.0f}s waiting for refinement")
+                time.sleep(0.01)
+                continue
+            data = self.frontend_queue.get()
+            if data[0] == "color_refinement_done":
+                if len(data) >= 5 and data[4] is not None:
+                    torch.cuda.current_stream().wait_event(data[4])
+                return data[1]
+
+    def run(self):
+        start = self._start_event
+        end = self._end_event
+        backend_queue = self.backend_queue
+
         # Single-process threaded backend sharing the same CUDA context on a dedicated stream
         # Eliminates ~2.5-3s mp.spawn cold start, CUDA IPC serialization overhead, and CudaIPCTypes warnings.
-        self.backend_process = threading.Thread(target=self.backend.run, daemon=True)
+        backend_proc = threading.Thread(target=self.backend.run, daemon=True)
+        self.frontend.backend_ref = self.backend
         self.gui_process = None
-        backend_process = self.backend_process
         if self.use_gui:
             from gui import slam_gui
 
-            self.gui_process = mp.Process(
+            gui_proc = mp.Process(
                 target=slam_gui.run, args=(self.params_gui,), daemon=True
             )
-            gui_process = self.gui_process
-            gui_process.start()
+            gui_proc.start()
+            self.gui_process = gui_proc
             time.sleep(5)
 
-        # myq
-        print("Start backend")
-        backend_process.start()
-        # myq
-        print("start front")
+        Log("Starting backend")
+        backend_proc.start()
+        self.backend_process = backend_proc
+        self.frontend.backend_process = backend_proc
+        Log("Starting frontend")
         try:
             self.frontend.run()
         except BaseException:
@@ -237,9 +298,12 @@ class SLAM:
         Log("Total time", start.elapsed_time(end) * 0.001, tag="Eval")
         Log("Total FPS", N_frames / (start.elapsed_time(end) * 0.001), tag="Eval")
 
+        run_post_refine = os.environ.get("PANOGS_POST_REFINE", "0") == "1"
+
         if self.eval_rendering:
             self.gaussians = self.frontend.gaussians
             kf_indices = self.frontend.kf_indices
+            pinhole_intrinsics = self.config.get("Results", {}).get("pinhole_intrinsics")
             ATE = eval_ate(
                 self.frontend.cameras,
                 self.frontend.kf_indices,
@@ -249,16 +313,6 @@ class SLAM:
                 monocular=self.monocular,
             )
 
-            # rendering_result = eval_rendering(
-            #     self.frontend.cameras,
-            #     self.gaussians,
-            #     self.dataset,
-            #     self.save_dir,
-            #     self.pipeline_params,
-            #     self.background,
-            #     kf_indices=kf_indices,
-            #     iteration="before_opt",
-            # )
             rendering_result = eval_panoramic_rendering(
                 self.frontend.cameras,
                 self.gaussians,
@@ -268,6 +322,7 @@ class SLAM:
                 self.background,
                 kf_indices=kf_indices,
                 iteration="before_opt",
+                pinhole_intrinsics=pinhole_intrinsics,
             )
             columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
             metrics_table = wandb.Table(columns=columns)
@@ -280,63 +335,37 @@ class SLAM:
                 FPS,
             )
 
-            # re-used the frontend queue to retrive the gaussians from the backend.
-            while not frontend_queue.empty():
-                frontend_queue.get()
-            backend_queue.put(["color_refinement"])
-            while True:
-                if frontend_queue.empty():
-                    time.sleep(0.01)
-                    continue
-                data = frontend_queue.get()
-                if data[0] == "sync_backend" and frontend_queue.empty():
-                    if len(data) >= 5 and data[4] is not None:
-                        torch.cuda.current_stream().wait_event(data[4])
-                    gaussians = data[1]
-                    self.gaussians = gaussians
-                    break
+            if run_post_refine:
+                self.gaussians = self._wait_backend_refinement()
+                rendering_result = eval_panoramic_rendering(
+                    self.frontend.cameras,
+                    self.gaussians,
+                    self.dataset,
+                    self.save_dir,
+                    self.pipeline_params,
+                    self.background,
+                    kf_indices=kf_indices,
+                    iteration="after_opt",
+                    pinhole_intrinsics=pinhole_intrinsics,
+                )
+                metrics_table.add_data(
+                    "After",
+                    rendering_result["mean_psnr"],
+                    rendering_result["mean_ssim"],
+                    rendering_result["mean_lpips"],
+                    ATE,
+                    FPS,
+                )
+                save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
 
-            rendering_result = eval_rendering(
-                self.frontend.cameras,
-                self.gaussians,
-                self.dataset,
-                self.save_dir,
-                self.pipeline_params,
-                self.background,
-                kf_indices=kf_indices,
-                iteration="after_opt",
-            )
-            metrics_table.add_data(
-                "After",
-                rendering_result["mean_psnr"],
-                rendering_result["mean_ssim"],
-                rendering_result["mean_lpips"],
-                ATE,
-                FPS,
-            )
-            wandb.log({"Metrics": metrics_table})
-            save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
-        elif os.environ.get("PANOGS_POST_REFINE") == "1":
-            while not frontend_queue.empty():
-                frontend_queue.get()
-            backend_queue.put(["color_refinement"])
-            while True:
-                if frontend_queue.empty():
-                    time.sleep(0.01)
-                    continue
-                data = frontend_queue.get()
-                if data[0] == "sync_backend" and frontend_queue.empty():
-                    if len(data) >= 5 and data[4] is not None:
-                        torch.cuda.current_stream().wait_event(data[4])
-                    self.gaussians = data[1]
-                    break
+            if self.save_dir is not None:
+                wandb.log({"Metrics": metrics_table})
+        elif run_post_refine:
+            self.gaussians = self._wait_backend_refinement()
             if self.save_dir:
                 save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
 
         self.shutdown_workers()
-
-    def run(self):
-        pass
 
     def shutdown_workers(self):
         """Stop the worker processes and release CUDA / queue resources.
@@ -370,7 +399,7 @@ class SLAM:
                 front_map = self.frontend.gaussians
                 if front_map is not None:
                     self.frontend.gaussians = clone_obj(front_map)
-                if self.eval_rendering:
+                if self.gaussians is not None:
                     self.gaussians = (self.frontend.gaussians if self.gaussians is front_map
                                       else clone_obj(self.gaussians))
                 self.frontend.occ_aware_visibility.clear()
@@ -385,6 +414,11 @@ class SLAM:
             ("GUI", self.gui_process),
         ):
             if proc is None:
+                continue
+            if isinstance(proc, threading.Thread):
+                if proc.ident is None:
+                    continue
+            elif proc.pid is None:
                 continue
             proc.join(timeout=15.0)
             if proc.is_alive():
@@ -439,9 +473,6 @@ if __name__ == "__main__":
 
     mp.set_start_method("spawn")
 
-    with open(args.config, "r") as yml:
-        config = yaml.safe_load(yml)
-
     config = load_config(args.config)
     save_dir = None
 
@@ -494,9 +525,12 @@ if __name__ == "__main__":
     finally:
         # Covers failures raised after the frontend loop (evaluation, saving),
         # which would otherwise leave the backend process holding VRAM.
-        if slam is not None:
-            slam.shutdown_workers()
-    wandb.finish()
+        try:
+            if slam is not None:
+                slam.shutdown_workers()
+        finally:
+            if config["Results"]["save_results"]:
+                wandb.finish()
 
     # All done
     Log("Done.")

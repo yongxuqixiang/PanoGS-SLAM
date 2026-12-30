@@ -1,10 +1,38 @@
 import atexit
+import importlib.machinery
 import os
 import signal
 import sys
 import time
 from argparse import ArgumentParser
 from datetime import datetime
+
+
+def _prefer_inplace_submodules():
+    """Prepend locally built in-place CUDA extensions matching this Python ABI."""
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    valid_names = {f"_C{suf}" for suf in importlib.machinery.EXTENSION_SUFFIXES}
+    added = []
+    for rel_dir, pkg_name in (
+        ("submodules/odgs-gaussian-rasterization", "odgs_gaussian_rasterization"),
+        ("submodules/simple-knn", "simple_knn"),
+    ):
+        sub_dir = os.path.join(repo_dir, rel_dir)
+        pkg_dir = os.path.join(sub_dir, pkg_name)
+        if os.path.isdir(pkg_dir) and any(
+            os.path.isfile(os.path.join(pkg_dir, name)) for name in valid_names
+        ):
+            while sub_dir in sys.path:
+                sys.path.remove(sub_dir)
+            sys.path.insert(0, sub_dir)
+            added.append(sub_dir)
+    if added:
+        existing = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+        merged = added + [p for p in existing if p not in added]
+        os.environ["PYTHONPATH"] = os.pathsep.join(merged)
+
+
+_prefer_inplace_submodules()
 
 import torch
 import torch.multiprocessing as mp
@@ -17,7 +45,7 @@ from gaussian_splatting.utils.system_utils import mkdir_p
 from gui import gui_utils
 from utils.config_utils import load_config
 from utils.dataset import load_dataset
-from utils.eval_utils import eval_ate, eval_rendering, save_gaussians, eval_panoramic_rendering
+from utils.eval_utils import eval_ate, save_gaussians, eval_panoramic_rendering
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import FakeQueue
 from utils.slam_backend import BackEnd
@@ -73,9 +101,13 @@ class SLAM:
 
         frontend_queue = mp.Queue()
         backend_queue = mp.Queue()
+        self.frontend_queue = frontend_queue
+        self.backend_queue = backend_queue
 
         q_main2vis = mp.Queue() if self.use_gui else FakeQueue()
         q_vis2main = mp.Queue() if self.use_gui else FakeQueue()
+        self.q_main2vis = q_main2vis
+        self.q_vis2main = q_vis2main
 
         self.config["Results"]["save_dir"] = save_dir
         self.config["Training"]["monocular"] = self.monocular
@@ -111,27 +143,35 @@ class SLAM:
             q_vis2main=q_vis2main,
         )
 
+        self._start_event = start
+        self._end_event = end
+
+    def run(self):
+        start = self._start_event
+        end = self._end_event
+        frontend_queue = self.frontend_queue
+        backend_queue = self.backend_queue
+
         # Worker processes are daemonised and their handles are kept on `self`
         # so that an aborted run can never leave orphaned children holding on
         # to CUDA contexts (which shows up as leaked VRAM in nvidia-smi).
-        self.backend_process = mp.Process(target=self.backend.run, daemon=True)
+        backend_proc = mp.Process(target=self.backend.run, daemon=True)
         self.gui_process = None
-        backend_process = self.backend_process
         if self.use_gui:
             from gui import slam_gui
 
-            self.gui_process = mp.Process(
+            gui_proc = mp.Process(
                 target=slam_gui.run, args=(self.params_gui,), daemon=True
             )
-            gui_process = self.gui_process
-            gui_process.start()
+            gui_proc.start()
+            self.gui_process = gui_proc
             time.sleep(5)
 
-        # myq
-        print("Start backend")
-        backend_process.start()
-        # myq
-        print("start front")
+        Log("Starting backend")
+        backend_proc.start()
+        self.backend_process = backend_proc
+        self.frontend.backend_process = backend_proc
+        Log("Starting frontend")
         try:
             self.frontend.run()
         except BaseException:
@@ -160,16 +200,7 @@ class SLAM:
                 monocular=self.monocular,
             )
 
-            # rendering_result = eval_rendering(
-            #     self.frontend.cameras,
-            #     self.gaussians,
-            #     self.dataset,
-            #     self.save_dir,
-            #     self.pipeline_params,
-            #     self.background,
-            #     kf_indices=kf_indices,
-            #     iteration="before_opt",
-            # )
+            pinhole_intrinsics = self.config.get("Results", {}).get("pinhole_intrinsics")
             rendering_result = eval_panoramic_rendering(
                 self.frontend.cameras,
                 self.gaussians,
@@ -179,6 +210,7 @@ class SLAM:
                 self.background,
                 kf_indices=kf_indices,
                 iteration="before_opt",
+                pinhole_intrinsics=pinhole_intrinsics,
             )
             columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
             metrics_table = wandb.Table(columns=columns)
@@ -191,21 +223,26 @@ class SLAM:
                 FPS,
             )
 
-            # re-used the frontend queue to retrive the gaussians from the backend.
+            # re-used the frontend queue to retrieve the refined gaussians from the backend.
             while not frontend_queue.empty():
                 frontend_queue.get()
             backend_queue.put(["color_refinement"])
+            timeout_s = float(os.environ.get("PANOGS_REFINE_TIMEOUT", "1800"))
+            deadline = (time.monotonic() + timeout_s) if timeout_s > 0 else None
             while True:
                 if frontend_queue.empty():
+                    if self.backend_process is not None and not self.backend_process.is_alive():
+                        raise RuntimeError("Backend worker exited unexpectedly during color refinement")
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise TimeoutError(f"Timed out after {timeout_s:.0f}s waiting for color refinement")
                     time.sleep(0.01)
                     continue
                 data = frontend_queue.get()
-                if data[0] == "sync_backend" and frontend_queue.empty():
-                    gaussians = data[1]
-                    self.gaussians = gaussians
+                if data[0] == "color_refinement_done":
+                    self.gaussians = data[1]
                     break
 
-            rendering_result = eval_rendering(
+            rendering_result = eval_panoramic_rendering(
                 self.frontend.cameras,
                 self.gaussians,
                 self.dataset,
@@ -214,6 +251,7 @@ class SLAM:
                 self.background,
                 kf_indices=kf_indices,
                 iteration="after_opt",
+                pinhole_intrinsics=pinhole_intrinsics,
             )
             metrics_table.add_data(
                 "After",
@@ -223,13 +261,11 @@ class SLAM:
                 ATE,
                 FPS,
             )
-            wandb.log({"Metrics": metrics_table})
+            if self.save_dir is not None:
+                wandb.log({"Metrics": metrics_table})
             save_gaussians(self.gaussians, self.save_dir, "final_after_opt", final=True)
 
         self.shutdown_workers()
-
-    def run(self):
-        pass
 
     def shutdown_workers(self):
         """Stop the worker processes and release CUDA / queue resources.
@@ -257,7 +293,7 @@ class SLAM:
             ("Backend", self.backend_process),
             ("GUI", self.gui_process),
         ):
-            if proc is None:
+            if proc is None or proc.pid is None:
                 continue
             proc.join(timeout=15.0)
             if proc.is_alive():
@@ -307,9 +343,6 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _handle_termination)
 
     mp.set_start_method("spawn")
-
-    with open(args.config, "r") as yml:
-        config = yaml.safe_load(yml)
 
     config = load_config(args.config)
     save_dir = None
@@ -363,9 +396,12 @@ if __name__ == "__main__":
     finally:
         # Covers failures raised after the frontend loop (evaluation, saving),
         # which would otherwise leave the backend process holding VRAM.
-        if slam is not None:
-            slam.shutdown_workers()
-    wandb.finish()
+        try:
+            if slam is not None:
+                slam.shutdown_workers()
+        finally:
+            if config["Results"]["save_results"]:
+                wandb.finish()
 
     # All done
     Log("Done.")

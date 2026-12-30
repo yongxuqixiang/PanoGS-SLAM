@@ -141,20 +141,21 @@ class FrontEnd(mp.Process):
         self.use_depth_estimation = config.get("depth_estimation", {}).get("enabled", False)
 
         # Visualization config
+        base_save_dir = config.get("Results", {}).get("save_dir") or "results"
         self.save_depth_visualization = config.get("depth_estimation", {}).get("save_visualization", True)
-        self.visualization_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "depth_visualization")
+        self.visualization_dir = os.path.join(base_save_dir, "depth_visualization")
 
         # Rendered-image saving config
         self.save_render_images = config.get("Results", {}).get("save_render_images", True)
-        self.render_images_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "render_images")
+        self.render_images_dir = os.path.join(base_save_dir, "render_images")
         self.render_images_interval = config.get("Results", {}).get("render_images_interval", 100)  # save every 100 frames
         self.save_render_depth = config.get("Results", {}).get("save_render_depth", True)
-        self.render_depth_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "render_depth")
+        self.render_depth_dir = os.path.join(base_save_dir, "render_depth")
         
         
         # Edge-loss visualization config
         self.save_edge_loss_visualization = config.get("Training", {}).get("save_edge_loss_visualization", False)
-        self.edge_loss_visualization_dir = os.path.join(config.get("Results", {}).get("save_dir", "results"), "edge_loss_visualization")
+        self.edge_loss_visualization_dir = os.path.join(base_save_dir, "edge_loss_visualization")
         self.edge_loss_visualization_interval = config.get("Training", {}).get("edge_loss_visualization_interval", 10)  # save every 10 frames
         
     def set_hyperparams(self):
@@ -176,6 +177,11 @@ class FrontEnd(mp.Process):
         if depth_mode in ("geo_init", "none", "random", "random_compat"):
             self.use_depth_estimation = False
             self.depth_estimator = None
+        elif depth_mode == "bifuse_fp32" and not self.use_depth_estimation:
+            raise ValueError(
+                "PANOGS_DEPTH_MODE=bifuse_fp32 conflicts with depth_estimation.enabled=false in config; "
+                "enable depth_estimation in the config or unset PANOGS_DEPTH_MODE."
+            )
         if self.use_depth_estimation:
             try:
                 if create_depth_estimator is not None:
@@ -184,9 +190,13 @@ class FrontEnd(mp.Process):
                     pretrained_path = self.config.get('depth_estimation', {}).get('pretrained_path', 'default')
                     Log(f"Depth estimator enabled: weights={pretrained_path}")
                 else:
+                    if depth_mode == "bifuse_fp32":
+                        raise RuntimeError("BiFuse depth estimation module is unavailable under PANOGS_DEPTH_MODE=bifuse_fp32")
                     Log("Depth estimation module unavailable, falling back to random depth")
                     self.use_depth_estimation = False
             except Exception as e:
+                if depth_mode == "bifuse_fp32":
+                    raise
                 Log(f"Failed to initialize depth estimator: {e}, falling back to random depth")
                 self.use_depth_estimation = False
         
@@ -541,6 +551,8 @@ class FrontEnd(mp.Process):
                         model_type = self.config.get('depth_estimation', {}).get('model', 'bifuse')
                         Log(f"BiFuse depth estimation, frame {cur_frame_idx}")
                     except Exception as e:
+                        if os.environ.get("PANOGS_DEPTH_MODE", "geo_init").strip().lower() == "bifuse_fp32":
+                            raise
                         Log(f"Depth estimation failed: {e}, using random depth")
                         estimated_depth = None
                         initial_depth = 2 * torch.ones(1, gt_img.shape[1], gt_img.shape[2])
@@ -1390,6 +1402,12 @@ class FrontEnd(mp.Process):
                     try:
                         data = self.frontend_queue.get(timeout=0.005)
                     except Exception:
+                        b_err = getattr(getattr(self, "backend_ref", None), "fatal_error", None)
+                        if b_err is not None:
+                            raise RuntimeError(f"Backend worker failed: {b_err}") from b_err
+                        bp = getattr(self, "backend_process", None)
+                        if bp is not None and not bp.is_alive():
+                            raise RuntimeError("Backend worker exited unexpectedly while frontend was waiting")
                         continue
                     if data[0] == "sync_backend":
                         self.sync_backend(data)

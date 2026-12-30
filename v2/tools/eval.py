@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+from copy import deepcopy
 import json
 
 import matplotlib
@@ -53,10 +54,12 @@ def load_ground_truth_poses(extrinsics_path, views_path):
     pose_ids = []
     first_center = None
 
-    for view in views_data["views"]:
+    for frame_idx, view in enumerate(views_data["views"]):
         view_data = view["value"]["ptr_wrapper"]["data"]
         id_pose = view_data["id_pose"]
-        pose_ids.append(id_pose)
+        # Mirror PanoramicDataset: Camera.uid is always the 0-based frame index
+        # (PALVIO JSON uses 1-based id_pose, while trj_XXXX.json stores 0-based uid).
+        pose_ids.append(frame_idx)
 
         rotation, center = extrinsics_dict[id_pose]
 
@@ -110,7 +113,8 @@ def evaluate_trajectory(poses_gt, poses_est, monocular=True, output="trajectory_
     traj_est = trajectory.PosePath3D(poses_se3=poses_est)
 
     print(f"Aligning trajectories (scale correction: {monocular})...")
-    traj_est_aligned = trajectory.align_trajectory(traj_est, traj_ref, correct_scale=monocular)
+    traj_est_aligned = deepcopy(traj_est)
+    traj_est_aligned.align(traj_ref, correct_scale=monocular)
 
     # Absolute pose error (APE) on the translation part
     data = (traj_ref, traj_est_aligned)

@@ -128,6 +128,43 @@ def rasterize_gaussians(
         and (gaussian_mask is None or gaussian_mask.numel() == 0)
         and not raster_settings.debug
     ):
+        pixel_mask_t = torch.empty(0) if pixel_mask is None else pixel_mask
+        need_grad = torch.is_grad_enabled() and any(
+            isinstance(t, torch.Tensor) and t.requires_grad
+            for t in (
+                means3D,
+                means2D,
+                sh,
+                colors_precomp,
+                opacities,
+                scales,
+                rotations,
+                cov3Ds_precomp,
+                theta,
+                rho,
+            )
+        )
+        if not need_grad:
+            color, depth, opacity, radii, n_touched, _sid = _C.fast_rasterize_forward(
+                raster_settings.bg,
+                means3D,
+                colors_precomp,
+                opacities,
+                scales,
+                rotations,
+                raster_settings.scale_modifier,
+                cov3Ds_precomp,
+                raster_settings.viewmatrix,
+                raster_settings.image_height,
+                raster_settings.image_width,
+                sh,
+                raster_settings.sh_degree,
+                raster_settings.campos,
+                pixel_mask_t,
+                False,
+            )
+            empty_f = torch.empty(0, device=means3D.device, dtype=torch.float32)
+            return color, depth, empty_f, radii, empty_f, empty_f, empty_f, opacity, n_touched
         return _FastRasterizeGaussians.apply(
             means3D,
             means2D,
@@ -139,7 +176,7 @@ def rasterize_gaussians(
             cov3Ds_precomp,
             theta,
             rho,
-            torch.empty(0) if pixel_mask is None else pixel_mask,
+            pixel_mask_t,
             raster_settings,
         )
     return _RasterizeGaussians.apply(

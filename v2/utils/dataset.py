@@ -602,6 +602,11 @@ class PanoramicDataset(BaseDataset):
             parent_img = os.path.join("..", dataset_path_image)
             if os.path.exists(parent_img):
                 dataset_path_image = parent_img
+        if not os.path.exists(dataset_path_image):
+            fallback_img = os.path.join(dataset_path, "images")
+            if os.path.isdir(fallback_img):
+                print(f"Image dir '{dataset_path_image}' not found; falling back to '{fallback_img}'")
+                dataset_path_image = fallback_img
         for idx, view in enumerate(views_data["views"]):
             view_data = view["value"]["ptr_wrapper"]["data"]
             filename = view_data["filename"]
@@ -640,6 +645,7 @@ class PanoramicDataset(BaseDataset):
             self.timestamps.append(timestamp)
         # Number of images
         self.image_num = len(self.image_paths)
+        self.num_imgs = self.image_num
         
         self.fovx = self.config["Dataset"]["fovx"] / 180 * np.pi
         self.fovy = self.config["Dataset"]["fovy"] / 180 * np.pi
@@ -651,9 +657,14 @@ class PanoramicDataset(BaseDataset):
         print("size: ", self.width, self.height)
         # Load the mask
         if self.config["Dataset"]["mask_path"] is not None:
-            mask_np = cv2.imread(self.config["Dataset"]["mask_path"], 0)
+            mask_path = self.config["Dataset"]["mask_path"]
+            if not os.path.exists(mask_path) and not os.path.isabs(mask_path):
+                parent_mask = os.path.join("..", mask_path)
+                if os.path.exists(parent_mask):
+                    mask_path = parent_mask
+            mask_np = cv2.imread(mask_path, 0)
             if mask_np is None:
-                raise RuntimeError(f"failed to load mask: {self.config['Dataset']['mask_path']}")
+                raise RuntimeError(f"failed to load mask: {mask_path}")
 
             # Ensure the mask matches the expected size
             if mask_np.shape != (self.height, self.width):
@@ -674,6 +685,9 @@ class PanoramicDataset(BaseDataset):
         pose = torch.tensor(self.poses[idx], dtype=self.dtype, device=self.device)
 
         fut = self._prefetch_futures.pop(idx, None)
+        # Drop skipped prefetch futures (e.g. strided eval) so host RAM stays bounded
+        for stale_idx in [k for k in self._prefetch_futures if k < idx]:
+            self._prefetch_futures.pop(stale_idx, None)
         if fut is not None:
             img_u8_cpu = fut.result()
         else:
